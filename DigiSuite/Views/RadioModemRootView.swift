@@ -111,6 +111,10 @@ final class RadioModemViewModel: ObservableObject {
             }
         }
     }
+    @Published var sstvSubmode: SSTVMode =
+        SSTVMode.named(UserDefaults.standard.string(forKey: "sstvSubmode") ?? "") ?? .robot36 {
+        didSet { UserDefaults.standard.set(sstvSubmode.name, forKey: "sstvSubmode") }
+    }
     @Published var liveImage: UIImage?
     @Published private(set) var pictureOffsetHz = 0
     @Published var waterfallRows: [[Float]] = []
@@ -217,11 +221,12 @@ final class RadioModemViewModel: ObservableObject {
     let history = RadioHistoryStore()
     private let capture = RadioAudioCaptureService()
     private let player = RadioAudioPlayer()
-    private let transmitter = Robot36Transmitter()
     private let ft8Transmitter = FT8Transmitter()
     private let receivePipeline = RadioReceivePipeline()
     private let locationService = LocationService()
     private var activePictureID: UUID?
+    private var activePictureWidth = 320
+    private var activePictureHeight = 240
     private var imageBytes = Data(repeating: 0, count: 320 * 240 * 4)
 
     init() {
@@ -308,6 +313,8 @@ final class RadioModemViewModel: ObservableObject {
     func clearReceive() {
         apply(receivePipeline.reset())
         activePictureID = nil
+        activePictureWidth = 320
+        activePictureHeight = 240
         liveImage = nil
         imageBytes = Data(repeating: 0, count: 320 * 240 * 4)
         decodedMessages.removeAll()
@@ -336,14 +343,16 @@ final class RadioModemViewModel: ObservableObject {
     func transmit(image: UIImage, overlay: TextOverlayConfig) {
         guard selectedMode == .robot36, !transmitting else { return }
         if listening { stopReceive() }
+        let sstv = sstvSubmode
         guard let rgba = Self.overlayRGBA(base: image, config: overlay,
-                                          callsign: callsign, gridsquare: gridsquare) else {
-            errorMessage = "Could not prepare the selected image for Robot 36."
+                                          callsign: callsign, gridsquare: gridsquare,
+                                          width: sstv.width, height: sstv.height) else {
+            errorMessage = "Could not prepare the selected image for \(sstv.name)."
             return
         }
         transmitting = true
         status = .synchronizing
-        let transmitter = self.transmitter
+        let transmitter = SSTVTransmitter(sstvMode: sstv)
         let rightToneHz: Double? = pttToneEnabled ? pttToneFrequency : nil
         DispatchQueue.global(qos: .userInitiated).async { [weak self, transmitter] in
             let samples = (try? transmitter.encode(rgba, sampleRate: 12_000, amplitude: 0.35)) ?? []
@@ -352,15 +361,15 @@ final class RadioModemViewModel: ObservableObject {
                 guard self.transmitting else { return }
                 guard !samples.isEmpty else {
                     self.transmitting = false
-                    self.errorMessage = "Could not encode the Robot 36 image."
+                    self.errorMessage = "Could not encode the \(sstv.name) image."
                     return
                 }
-                self.status = .receiving(mode: "Transmitting Robot 36", line: 0, totalLines: 240)
+                self.status = .receiving(mode: "Transmitting \(sstv.name)", line: 0, totalLines: sstv.lines)
                 self.player.play(left: samples, rightToneHz: rightToneHz, sampleRate: 12_000,
                                  completion: { [weak self] in
                                      DispatchQueue.main.async {
                                          self?.transmitting = false
-                                         self?.status = .complete("Robot 36 audio sent")
+                                         self?.status = .complete("\(sstv.name) audio sent")
                                      }
                                  },
                                  failure: { [weak self] error in
@@ -426,18 +435,21 @@ final class RadioModemViewModel: ObservableObject {
         for event in events {
             switch event {
             case .status(let newStatus): status = newStatus
-            case .pictureStarted(let id, _, _, _, let offset):
+            case .pictureStarted(let id, _, let width, let height, let offset):
                 activePictureID = id
+                activePictureWidth = width
+                activePictureHeight = height
                 pictureOffsetHz = offset
-                imageBytes = Data(repeating: 0, count: 320 * 240 * 4)
+                imageBytes = Data(repeating: 0, count: width * height * 4)
                 liveImage = nil
             case .pictureRows(let id, let from, let count, let rgba):
                 guard id == activePictureID else { continue }
-                let start = from * 320 * 4
-                let end = min(imageBytes.count, start + count * 320 * 4)
+                let rowStride = activePictureWidth * 4
+                let start = from * rowStride
+                let end = min(imageBytes.count, start + count * rowStride)
                 if end > start, rgba.count >= end - start {
                     imageBytes.replaceSubrange(start..<end, with: rgba.prefix(end - start))
-                    liveImage = Self.makeImage(imageBytes, width: 320, height: 240)
+                    liveImage = Self.makeImage(imageBytes, width: activePictureWidth, height: activePictureHeight)
                 }
             case .pictureFinished(let picture):
                 activePictureID = nil
@@ -468,11 +480,10 @@ final class RadioModemViewModel: ObservableObject {
     }
 
     /// Composes the transmit image with the configured overlay text, returning
-    /// Robot 36-sized RGBA bytes.
+    /// RGBA bytes at the selected SSTV mode's size.
     private static func overlayRGBA(base: UIImage, config: TextOverlayConfig,
-                                    callsign rawCallsign: String, gridsquare rawGridsquare: String) -> Data? {
-        let width = 320
-        let height = 240
+                                    callsign rawCallsign: String, gridsquare rawGridsquare: String,
+                                    width: Int, height: Int) -> Data? {
         let callsign = rawCallsign.trimmingCharacters(in: .whitespaces)
         let gridsquare = rawGridsquare.trimmingCharacters(in: .whitespaces)
         let message = config.message.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -531,10 +542,12 @@ final class RadioModemViewModel: ObservableObject {
     }
 
     static func overlayPreview(base: UIImage, config: TextOverlayConfig,
-                              callsign: String, gridsquare: String) -> UIImage? {
+                              callsign: String, gridsquare: String,
+                              width: Int, height: Int) -> UIImage? {
         guard let rgba = overlayRGBA(base: base, config: config,
-                                    callsign: callsign, gridsquare: gridsquare) else { return nil }
-        return makeImage(rgba, width: 320, height: 240)
+                                    callsign: callsign, gridsquare: gridsquare,
+                                    width: width, height: height) else { return nil }
+        return makeImage(rgba, width: width, height: height)
     }
 
     static func makeImage(_ data: Data, width: Int, height: Int) -> UIImage? {
@@ -854,7 +867,8 @@ private struct TransmitTab: View {
     private var preview: UIImage? {
         guard let image else { return nil }
         return RadioModemViewModel.overlayPreview(base: image, config: overlay,
-                                                 callsign: model.callsign, gridsquare: model.gridsquare)
+                                                 callsign: model.callsign, gridsquare: model.gridsquare,
+                                                 width: model.sstvSubmode.width, height: model.sstvSubmode.height)
     }
 
     var body: some View {
@@ -864,6 +878,13 @@ private struct TransmitTab: View {
                     Picker("Transmit mode", selection: $model.selectedMode) {
                         ForEach(ModemDescriptor.all) { modem in
                             Text(modem.id.title).tag(modem.id).disabled(!modem.transmitEnabled)
+                        }
+                    }
+                    if model.selectedMode == .robot36 {
+                        Picker("SSTV submode", selection: $model.sstvSubmode) {
+                            ForEach(SSTVMode.all) { sstvMode in
+                                Text(sstvMode.name).tag(sstvMode)
+                            }
                         }
                     }
                 }
@@ -888,14 +909,15 @@ private struct TransmitTab: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
-                    Section("Robot 36 image") {
+                    Section("SSTV image") {
                         PhotosPicker(selection: $selection, matching: .images) {
                             Label(image == nil ? "Choose image" : "Choose another image", systemImage: "photo")
                         }
                         if let preview {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Preview").font(.caption).foregroundStyle(.secondary)
-                                Image(uiImage: preview).resizable().aspectRatio(4.0/3.0, contentMode: .fit)
+                                Image(uiImage: preview).resizable()
+                                    .aspectRatio(CGFloat(model.sstvSubmode.width) / CGFloat(model.sstvSubmode.height), contentMode: .fit)
                             }
                         }
                     }
@@ -1011,7 +1033,8 @@ private struct OverlayEditorView: View {
                 Section("Position") {
                     if let base {
                         OverlayPreview(base: base, config: $config,
-                                       callsign: model.callsign, gridsquare: model.gridsquare)
+                                       callsign: model.callsign, gridsquare: model.gridsquare,
+                                       width: model.sstvSubmode.width, height: model.sstvSubmode.height)
                             .frame(height: 220)
                     } else {
                         Text("Choose an image first.").foregroundStyle(.secondary)
@@ -1036,10 +1059,13 @@ private struct OverlayPreview: View {
     @Binding var config: TextOverlayConfig
     let callsign: String
     let gridsquare: String
+    let width: Int
+    let height: Int
 
     var body: some View {
         let preview = RadioModemViewModel.overlayPreview(base: base, config: config,
-                                                        callsign: callsign, gridsquare: gridsquare) ?? base
+                                                        callsign: callsign, gridsquare: gridsquare,
+                                                        width: width, height: height) ?? base
         return GeometryReader { geo in
             Image(uiImage: preview)
                 .resizable()
@@ -1063,7 +1089,7 @@ private struct OverlayPreview: View {
                         }
                 )
         }
-        .aspectRatio(4.0/3.0, contentMode: .fit)
+        .aspectRatio(CGFloat(width) / CGFloat(height), contentMode: .fit)
     }
 }
 

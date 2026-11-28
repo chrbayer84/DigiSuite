@@ -9,7 +9,7 @@ enum RadioModeID: String, CaseIterable, Identifiable, Codable, Hashable, Sendabl
 
     var title: String {
         switch self {
-        case .robot36: return "Robot 36 SSTV"
+        case .robot36: return "SSTV"
         case .ft8: return "FT8"
         case .rtty: return "RTTY (planned)"
         }

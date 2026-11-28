@@ -40,36 +40,33 @@ final class RadioModemSignalTests: XCTestCase {
         XCTAssertGreaterThan(rows[0].decibels[32], -12)
     }
 
-    func testRobot36VIS8StartsPicture() {
-        let decoder = Robot36Decoder()
-        var signal: [Float] = []
-        appendTone(1_900, seconds: 0.300, to: &signal)
-        appendTone(1_200, seconds: 0.010, to: &signal)
-        appendTone(1_900, seconds: 0.300, to: &signal)
-        appendTone(1_200, seconds: 0.030, to: &signal)
-        let vis: UInt8 = 8
-        var parity = 0
-        for bit in 0..<7 {
-            let one = (vis & (1 << bit)) != 0
-            if one { parity += 1 }
-            appendTone(one ? 1_100 : 1_300, seconds: 0.030, to: &signal)
-        }
-        appendTone(parity.isMultiple(of: 2) ? 1_300 : 1_100, seconds: 0.030, to: &signal)
-        appendTone(1_200, seconds: 0.030, to: &signal)
-        appendTone(1_200, seconds: 0.080, to: &signal)
+    func testVISStartsEachMode() {
+        let cases: [(vis: UInt8, name: String, width: Int, height: Int)] = [
+            (0x08, "Robot 36", 320, 240),
+            (0x2c, "Martin 1", 320, 256),
+            (0x3c, "Scottie 1", 320, 256),
+            (0x0c, "Robot 72", 320, 240),
+            (0x63, "PD 90", 320, 256)
+        ]
+        for expected in cases {
+            let decoder = SSTVDecoder()
+            var signal: [Float] = []
+            appendVIS(expected.vis, to: &signal)
+            appendTone(1_200, seconds: 0.080, to: &signal)
 
-        var events: [ReceiveEvent] = []
-        for start in stride(from: 0, to: signal.count, by: 960) {
-            let end = min(signal.count, start + 960)
-            events += decoder.consume(AudioChunk(samples: Array(signal[start..<end]), sampleRate: 12_000, startSample: Int64(start)))
-        }
-
-        XCTAssertTrue(events.contains { event in
-            if case .pictureStarted(_, let title, let width, let height, _) = event {
-                return title == "Robot 36" && width == 320 && height == 240
+            var events: [ReceiveEvent] = []
+            for start in stride(from: 0, to: signal.count, by: 960) {
+                let end = min(signal.count, start + 960)
+                events += decoder.consume(AudioChunk(samples: Array(signal[start..<end]), sampleRate: 12_000, startSample: Int64(start)))
             }
-            return false
-        }, "Expected VIS 8 to start a 320×240 Robot 36 picture")
+
+            XCTAssertTrue(events.contains { event in
+                if case .pictureStarted(_, let title, let width, let height, _) = event {
+                    return title == expected.name && width == expected.width && height == expected.height
+                }
+                return false
+            }, "Expected VIS \(expected.vis) to start \(expected.name) \(expected.width)×\(expected.height)")
+        }
     }
 
     func testStreamingResamplerProducesTwelveKilohertzOutput() {
@@ -92,5 +89,20 @@ final class RadioModemSignalTests: XCTestCase {
         for index in 0..<count {
             output.append(0.6 * Float(sin(2 * .pi * frequency * Double(start + index) / 12_000)))
         }
+    }
+
+    private func appendVIS(_ vis: UInt8, to signal: inout [Float]) {
+        appendTone(1_900, seconds: 0.300, to: &signal)
+        appendTone(1_200, seconds: 0.010, to: &signal)
+        appendTone(1_900, seconds: 0.300, to: &signal)
+        appendTone(1_200, seconds: 0.030, to: &signal)
+        var parity = 0
+        for bit in 0..<7 {
+            let one = (vis & (1 << bit)) != 0
+            if one { parity += 1 }
+            appendTone(one ? 1_100 : 1_300, seconds: 0.030, to: &signal)
+        }
+        appendTone(parity.isMultiple(of: 2) ? 1_300 : 1_100, seconds: 0.030, to: &signal)
+        appendTone(1_200, seconds: 0.030, to: &signal)
     }
 }

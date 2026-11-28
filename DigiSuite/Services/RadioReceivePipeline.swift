@@ -8,7 +8,7 @@ struct RadioReceiveOutput: Sendable {
 /// Serializes mode decoding and shared spectrum analysis away from the UI and audio callback.
 final class RadioReceivePipeline: @unchecked Sendable {
     private let queue = DispatchQueue(label: "radio.receive.pipeline", qos: .userInitiated)
-    private var decoder: ReceiveModem = Robot36Decoder()
+    private var decoder: ReceiveModem = SSTVDecoder()
     private let spectrum = SpectrumAnalyzer()
 
     func setMode(_ mode: RadioModeID) {
@@ -20,9 +20,9 @@ final class RadioReceivePipeline: @unchecked Sendable {
 
     private static func makeDecoder(_ mode: RadioModeID) -> ReceiveModem {
         switch mode {
-        case .robot36: return Robot36Decoder()
+        case .robot36: return SSTVDecoder()
         case .ft8: return FT8Decoder()
-        case .rtty: return Robot36Decoder() // not yet implemented
+        case .rtty: return SSTVDecoder() // not yet implemented
         }
     }
 
