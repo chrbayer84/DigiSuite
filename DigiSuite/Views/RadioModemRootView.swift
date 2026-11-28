@@ -116,6 +116,7 @@ final class RadioModemViewModel: ObservableObject {
     @Published var waterfallRows: [[Float]] = []
     @Published var decodedMessages: [DecodedText] = []
     @Published var inputName = "No input"
+    @Published var inputLevelDBFS: Double = -120
     @Published var errorMessage: String?
     @Published var pttToneEnabled: Bool = UserDefaults.standard.bool(forKey: "pttToneEnabled") {
         didSet { UserDefaults.standard.set(pttToneEnabled, forKey: "pttToneEnabled") }
@@ -236,6 +237,11 @@ final class RadioModemViewModel: ObservableObject {
                 self.apply(output.events)
             }
         }
+        capture.onLevel = { [weak self] peak in
+            DispatchQueue.main.async {
+                self?.inputLevelDBFS = peak > 0 ? 20.0 * log10(Double(peak)) : -120
+            }
+        }
         capture.onError = { [weak self] message in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -277,7 +283,8 @@ final class RadioModemViewModel: ObservableObject {
                         guard let self else { return }
                         switch result {
                         case .success:
-                            self.inputName = Self.activeInputName
+                            let rate = Int(self.capture.inputSampleRate)
+                            self.inputName = rate > 0 ? "\(Self.activeInputName) · \(rate) Hz" : Self.activeInputName
                             self.listening = true
                             self.status = .listening
                         case .failure(let error):
@@ -294,6 +301,7 @@ final class RadioModemViewModel: ObservableObject {
         capture.stop()
         apply(receivePipeline.reset())
         listening = false
+        inputLevelDBFS = -120
         status = .idle
     }
 
@@ -654,6 +662,11 @@ private struct ReceiveTab: View {
                 HStack {
                     Circle().fill(model.listening ? .green : .gray).frame(width: 8, height: 8)
                     Text(statusLabel(model.status)).font(.caption).foregroundStyle(.secondary)
+                    if model.listening {
+                        Text(levelText)
+                            .font(.caption2).monospacedDigit().lineLimit(1)
+                            .foregroundStyle(levelColor)
+                    }
                     Spacer()
                     Label(model.inputName, systemImage: "mic.fill")
                         .font(.caption2).lineLimit(1).foregroundStyle(.secondary)
@@ -793,6 +806,20 @@ private struct ReceiveTab: View {
         case .complete(let text): return text
         case .error(let text): return text
         }
+    }
+
+    /// Live input peak, so it is visible whether the radio audio reaches the app,
+    /// is too quiet, or is clipping (which destroys modem tones).
+    private var levelText: String {
+        guard model.listening else { return "" }
+        if model.inputLevelDBFS <= -90 { return "no audio" }
+        return "\(Int(model.inputLevelDBFS.rounded())) dBFS"
+    }
+
+    private var levelColor: Color {
+        if model.inputLevelDBFS >= -1 { return .red }       // clipping
+        if model.inputLevelDBFS > -70 { return .green }
+        return .secondary
     }
 }
 

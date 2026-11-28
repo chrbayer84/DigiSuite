@@ -121,12 +121,17 @@ final class RadioAudioCaptureService {
     private var drainTimer: DispatchSourceTimer?
     private var resampler = StreamingAudioResampler()
     private var inputRate: Double = 0
+    var inputSampleRate: Double { inputRate }
     private var totalOutputSamples: Int64 = 0
     private var streamStartDate = Date()
     private var running = false
     private var observers: [NSObjectProtocol] = []
+    private var levelPeak: Float = 0
+    private var lastLevelAt = Date.distantPast
     var onAudio: ((AudioChunk) -> Void)?
     var onError: ((String) -> Void)?
+    /// Peak input level (0...1, ~10 Hz) so the UI can show whether audio is arriving.
+    var onLevel: ((Float) -> Void)?
 
     static func requestPermission(_ completion: @escaping (Bool) -> Void) {
         AVAudioApplication.requestRecordPermission(completionHandler: completion)
@@ -164,6 +169,7 @@ final class RadioAudioCaptureService {
             throw AudioServiceError.noInput
         }
         inputRate = format.sampleRate
+        levelPeak = 0
         #if DEBUG
         print("[DigiSuite] input route=\(session.currentRoute.inputs.first?.portName ?? "?") rate=\(format.sampleRate) ch=\(format.channelCount) interleaved=\(format.isInterleaved) common=\(format.commonFormat.rawValue)")
         #endif
@@ -209,6 +215,17 @@ final class RadioAudioCaptureService {
             guard let self, self.running else { return }
             let input = self.ring.drain(maximum: 4096)
             guard !input.isEmpty else { return }
+            var peak: Float = 0
+            for value in input {
+                let magnitude = abs(value)
+                if magnitude > peak { peak = magnitude }
+            }
+            if peak >= self.levelPeak { self.levelPeak = peak } else { self.levelPeak *= 0.85 }
+            let now = Date()
+            if now.timeIntervalSince(self.lastLevelAt) >= 0.1 {
+                self.lastLevelAt = now
+                self.onLevel?(self.levelPeak)
+            }
             let output = self.resampler.process(input, sampleRate: self.inputRate)
             guard !output.isEmpty else { return }
             let startDate = self.streamStartDate.addingTimeInterval(Double(self.totalOutputSamples) / 12_000)
@@ -222,11 +239,21 @@ final class RadioAudioCaptureService {
 
     private func observeSessionChanges() {
         let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] notification in
             guard let self, self.running else { return }
+            let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let reason = raw.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+            #if DEBUG
+            print("[DigiSuite] route change reason=\(String(describing: reason))")
+            #endif
+            // Only stop when the input actually went away. Benign changes (the session
+            // settling after activation, a category change, a cable being detected) used
+            // to end reception immediately on a device, which looked like "decoding
+            // stopped working".
+            guard reason == .oldDeviceUnavailable else { return }
             self.processingQueue.async {
                 self.stop()
-                self.onError?("The audio route changed. Start reception again to use the new input.")
+                self.onError?("The audio input was disconnected. Start reception again to use the new input.")
             }
         })
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] notification in
