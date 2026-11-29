@@ -121,6 +121,7 @@ final class RadioModemViewModel: ObservableObject {
     @Published var decodedMessages: [DecodedText] = []
     @Published var inputName = "No input"
     @Published var inputLevelDBFS: Double = -120
+    @Published var inputIsBuiltInMic = false
     @Published var errorMessage: String?
     @Published var pttToneEnabled: Bool = UserDefaults.standard.bool(forKey: "pttToneEnabled") {
         didSet { UserDefaults.standard.set(pttToneEnabled, forKey: "pttToneEnabled") }
@@ -290,6 +291,7 @@ final class RadioModemViewModel: ObservableObject {
                         case .success:
                             let rate = Int(self.capture.inputSampleRate)
                             self.inputName = rate > 0 ? "\(Self.activeInputName) · \(rate) Hz" : Self.activeInputName
+                            self.inputIsBuiltInMic = AVAudioSession.sharedInstance().currentRoute.inputs.first?.portType == .builtInMic
                             self.listening = true
                             self.status = .listening
                         case .failure(let error):
@@ -307,6 +309,7 @@ final class RadioModemViewModel: ObservableObject {
         apply(receivePipeline.reset())
         listening = false
         inputLevelDBFS = -120
+        inputIsBuiltInMic = false
         status = .idle
     }
 
@@ -683,6 +686,13 @@ private struct ReceiveTab: View {
                     Spacer()
                     Label(model.inputName, systemImage: "mic.fill")
                         .font(.caption2).lineLimit(1).foregroundStyle(.secondary)
+                }
+                if model.listening && model.inputIsBuiltInMic {
+                    Label("Using the iPhone microphone — radio audio isn't reaching the app. Connect a mic-capable adapter or USB interface.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 GeometryReader { geometry in
                     if geometry.size.width >= 680 {
