@@ -123,6 +123,9 @@ final class FT8Decoder: ReceiveModem {
         trimRows(before: slotStart - 2.0)
 
         let texts = decodeWindow(window)
+        #if DEBUG
+        print("[DigiSuite FT8] slot \(Int(slotStart)) rows=\(window.count) decoded=\(texts.count)")
+        #endif
         var events: [ReceiveEvent] = []
         for (text, snr) in texts {
             events.append(.decodedText(DecodedText(mode: .ft8,
@@ -145,6 +148,12 @@ final class FT8Decoder: ReceiveModem {
         guard window.count >= symbolsPerMessage else { return [] }
 
         let candidates = findCandidates(window)
+        #if DEBUG
+        if !candidates.isEmpty {
+            let desc = candidates.prefix(3).map { "t\($0.timeOffset)/f\($0.freqOffset)/s\(Int($0.score))" }.joined(separator: " ")
+            print("[DigiSuite FT8] candidates: \(desc)")
+        }
+        #endif
         let noise = waterfallNoise(window)
         var results: [(text: String, snr: Int?)] = []
         var seen: Set<String> = []

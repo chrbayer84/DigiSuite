@@ -163,14 +163,6 @@ final class RadioAudioCaptureService {
         try session.setActive(false)
         try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker])
         try session.setActive(true)
-        // Prefer a connected external input (USB interface, headset/adapter) over the
-        // built-in microphone. iOS sometimes keeps the built-in mic even when a
-        // mic-capable accessory is attached, which captures room noise instead of the
-        // radio and looks like "nothing decodes" at a plausible level.
-        if session.currentRoute.inputs.first?.portType == .builtInMic,
-           let external = session.availableInputs?.first(where: { $0.portType != .builtInMic }) {
-            try? session.setPreferredInput(external)
-        }
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
