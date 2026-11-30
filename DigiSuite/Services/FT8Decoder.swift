@@ -1,16 +1,21 @@
 import Accelerate
 import Foundation
 
-/// FT8 receive modem. Ports the reference implementation's ft8_lib (decode.c, ldpc.c) plus a
-/// 2048-point FFT waterfall, using the standard FT8 messages. BSD-3-Clause.
+/// FT8 receive modem. Ports GridTracker2's ft8_lib (monitor.c, decode.c, ldpc.c)
+/// using a 2x time- and frequency-oversampled waterfall so real (non-bin-aligned)
+/// FT8 signals decode. BSD-3-Clause.
 final class FT8Decoder: ReceiveModem {
     let mode: RadioModeID = .ft8
 
     private let inputRate = 12_000.0
-    private let rate = 12_800.0           // 2048-point FFT => 6.25 Hz bins
-    private let fftSize = 2048
-    private let numBins = 1024            // 0..6400 Hz positive bins
-    private let symbolSamples = 2048      // 0.160 s at 12.8 kHz
+    private let rate = 12_800.0
+    private let blockSize = 2048          // samples per symbol (0.160 s at 12.8 kHz)
+    private let timeOSR = 2
+    private let freqOSR = 2
+    private let subblockSize = 1024       // blockSize / timeOSR
+    private let fftSize = 4096            // blockSize * freqOSR
+    private let numBins = 1024            // 6.25 Hz bins (0..6400 Hz)
+    private let blockStride = 2 * 2 * 1024 // timeOSR * freqOSR * numBins
     private let slotSeconds = 15.0
     private let symbolsPerMessage = 79
     private let maxCandidates = 10
@@ -20,13 +25,12 @@ final class FT8Decoder: ReceiveModem {
     private let fftSetup: FFTSetup
     private let window: [Float]
 
-    private var sampleBuffer: [Float] = []
+    private var rawBuffer: [Float] = []
+    private var lastFrame: [Float]
+    private var waterfall: [Float] = []     // flat, blockStride per symbol
+    private var blockDates: [Double] = []   // wall-clock start of each stored block
+    private var storedStart = 0             // global block index of waterfall[0]
     private var streamStartDate: Date?
-    private var resampledCount: Int64 = 0
-
-    // Rolling waterfall: magnitudes in dB, with the UTC time of each row's first sample.
-    private var rows: [[Float]] = []
-    private var rowDates: [Date] = []
 
     private var hashes: [UInt32: String] = [:]
     private var decodedSlots: Set<Double> = []
@@ -37,14 +41,17 @@ final class FT8Decoder: ReceiveModem {
         window = (0..<fftSize).map {
             Float(0.5 - 0.5 * cos(2 * .pi * (Double($0) + 0.5) / Double(fftSize)))
         }
+        lastFrame = [Float](repeating: 0, count: fftSize)
     }
 
     func reset() -> [ReceiveEvent] {
-        sampleBuffer.removeAll(keepingCapacity: true)
+        rawBuffer.removeAll(keepingCapacity: true)
+        lastFrame = [Float](repeating: 0, count: fftSize)
+        waterfall.removeAll(keepingCapacity: true)
+        blockDates.removeAll(keepingCapacity: true)
+        storedStart = 0
         streamStartDate = nil
-        resampledCount = 0
-        rows.removeAll(keepingCapacity: true)
-        rowDates.removeAll(keepingCapacity: true)
+        hashes.removeAll(keepingCapacity: true)
         decodedSlots.removeAll(keepingCapacity: true)
         return []
     }
@@ -59,138 +66,156 @@ final class FT8Decoder: ReceiveModem {
 
         let resampled = resampler.process(chunk.samples, sampleRate: inputRate)
         guard !resampled.isEmpty else { return [] }
-        sampleBuffer.append(contentsOf: resampled)
+        rawBuffer.append(contentsOf: resampled)
 
         var events: [ReceiveEvent] = []
-        while sampleBuffer.count >= symbolSamples {
-            let frame = Array(sampleBuffer.prefix(symbolSamples))
-            sampleBuffer.removeFirst(symbolSamples)
-            let rowTime = (streamStartDate ?? .now).addingTimeInterval(Double(resampledCount) / rate)
-            resampledCount += Int64(symbolSamples)
-            rows.append(magnitudeSpectrum(frame))
-            rowDates.append(rowTime)
+        while rawBuffer.count >= blockSize {
+            let block = Array(rawBuffer.prefix(blockSize))
+            rawBuffer.removeFirst(blockSize)
+            processBlock(block)
             events += decodeReadySlots()
         }
         return events
     }
 
-    // MARK: - FFT
+    // MARK: - Waterfall
 
-    private func magnitudeSpectrum(_ samples: [Float]) -> [Float] {
-        var realp = [Float](repeating: 0, count: fftSize / 2)
-        var imagp = [Float](repeating: 0, count: fftSize / 2)
-        for i in 0..<(fftSize / 2) {
-            realp[i] = samples[2 * i] * window[2 * i]
-            imagp[i] = samples[2 * i + 1] * window[2 * i + 1]
-        }
-        realp.withUnsafeMutableBufferPointer { rp in
-            imagp.withUnsafeMutableBufferPointer { ip in
-                var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
-                vDSP_fft_zrip(fftSetup, &split, 1, vDSP_Length(log2(Double(fftSize))), FFTDirection(FFT_FORWARD))
+    private func processBlock(_ block: [Float]) {
+        let blockGlobal = storedStart + blockDates.count
+        for timeSub in 0..<timeOSR {
+            for i in 0..<(fftSize - subblockSize) { lastFrame[i] = lastFrame[i + subblockSize] }
+            let srcBase = timeSub * subblockSize
+            for i in 0..<subblockSize { lastFrame[fftSize - subblockSize + i] = block[srcBase + i] }
+
+            var realp = [Float](repeating: 0, count: fftSize / 2)
+            var imagp = [Float](repeating: 0, count: fftSize / 2)
+            for i in 0..<(fftSize / 2) {
+                realp[i] = lastFrame[2 * i] * window[2 * i]
+                imagp[i] = lastFrame[2 * i + 1] * window[2 * i + 1]
+            }
+            realp.withUnsafeMutableBufferPointer { rp in
+                imagp.withUnsafeMutableBufferPointer { ip in
+                    var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                    vDSP_fft_zrip(fftSetup, &split, 1, vDSP_Length(log2(Double(fftSize))), FFTDirection(FFT_FORWARD))
+                }
+            }
+            let norm = Float(fftSize * fftSize) / 4
+            for freqSub in 0..<freqOSR {
+                for bin in 0..<numBins {
+                    let src = bin * freqOSR + freqSub
+                    let power = (realp[src] * realp[src] + imagp[src] * imagp[src]) / norm
+                    waterfall.append(10 * log10(max(power, 1e-12)))
+                }
             }
         }
-        var magnitudes = [Float](repeating: 0, count: numBins)
-        let norm = Float(fftSize * fftSize) / 4
-        magnitudes[0] = toDB(abs(realp[0]) * abs(realp[0]) / norm)
-        for i in 1..<numBins {
-            let power = (realp[i] * realp[i] + imagp[i] * imagp[i]) / norm
-            magnitudes[i] = toDB(power)
-        }
-        return magnitudes
+        let start = (streamStartDate ?? .now).addingTimeInterval(Double(blockGlobal) * Double(blockSize) / rate)
+        blockDates.append(start.timeIntervalSince1970)
     }
 
-    private func toDB(_ power: Float) -> Float {
-        return 10 * log10(max(power, 1e-12))
+    private func magnitude(block: Int, timeSub: Int, freqSub: Int, bin: Int) -> Float {
+        let index = block - storedStart
+        guard index >= 0, index < blockDates.count, bin >= 0, bin < numBins else { return 0 }
+        return waterfall[index * blockStride + timeSub * (freqOSR * numBins) + freqSub * numBins + bin]
+    }
+
+    private func trimBlocks(before cutoff: Double) {
+        while let first = blockDates.first, first < cutoff {
+            blockDates.removeFirst()
+            waterfall.removeFirst(blockStride)
+            storedStart += 1
+        }
     }
 
     // MARK: - Slot handling
 
     private func decodeReadySlots() -> [ReceiveEvent] {
-        guard let now = rowDates.last?.timeIntervalSince1970 else { return [] }
+        guard let now = blockDates.last else { return [] }
         let readySpan = slotSeconds + 2.4
         let slotStart = floor((now - readySpan) / slotSeconds) * slotSeconds
         guard !decodedSlots.contains(slotStart) else { return [] }
-        guard let first = rowDates.first, first.timeIntervalSince1970 <= slotStart - 1.6 else { return [] }
+        guard let first = blockDates.first, first <= slotStart - 1.6 else { return [] }
         decodedSlots.insert(slotStart)
 
-        var window: [[Float]] = []
-        for (row, date) in zip(rows, rowDates) {
-            let t = date.timeIntervalSince1970
-            if t >= slotStart - 1.6 && t < slotStart + readySpan {
-                window.append(row)
+        let startTime = slotStart - 1.6
+        let endTime = slotStart + readySpan
+        var i0 = 0
+        while i0 < blockDates.count && blockDates[i0] < startTime { i0 += 1 }
+        var i1 = i0
+        while i1 < blockDates.count && blockDates[i1] < endTime { i1 += 1 }
+        let startBlock = storedStart + i0
+        let windowBlocks = i1 - i0
+
+        var events: [ReceiveEvent] = []
+        if windowBlocks >= symbolsPerMessage {
+            for (text, snr) in decodeWindow(startBlock: startBlock, blockCount: windowBlocks) {
+                events.append(.decodedText(DecodedText(mode: .ft8,
+                                                       receivedAt: Date(timeIntervalSince1970: slotStart),
+                                                       text: text, snr: snr)))
             }
         }
-        trimRows(before: slotStart - 2.0)
-
-        let texts = decodeWindow(window)
+        trimBlocks(before: slotStart - 2.0)
         #if DEBUG
-        print("[DigiSuite FT8] slot \(Int(slotStart)) rows=\(window.count) decoded=\(texts.count)")
+        print("[DigiSuite FT8] slot \(Int(slotStart)) blocks=\(windowBlocks) decoded=\(events.count)")
         #endif
-        var events: [ReceiveEvent] = []
-        for (text, snr) in texts {
-            events.append(.decodedText(DecodedText(mode: .ft8,
-                                                   receivedAt: Date(timeIntervalSince1970: slotStart),
-                                                   text: text, snr: snr)))
-        }
         return events
     }
 
-    private func trimRows(before cutoff: Double) {
-        while let first = rowDates.first, first.timeIntervalSince1970 < cutoff {
-            rowDates.removeFirst()
-            rows.removeFirst()
-        }
+    private struct Candidate {
+        var score: Float
+        var timeOffset: Int
+        var timeSub: Int
+        var freqOffset: Int
+        var freqSub: Int
     }
 
-    // MARK: - Decode a window of rows
-
-    private func decodeWindow(_ window: [[Float]]) -> [(text: String, snr: Int?)] {
-        guard window.count >= symbolsPerMessage else { return [] }
-
-        let candidates = findCandidates(window)
+    private func decodeWindow(startBlock: Int, blockCount: Int) -> [(text: String, snr: Int?)] {
+        let candidates = findCandidates(startBlock: startBlock, blockCount: blockCount)
         #if DEBUG
         if !candidates.isEmpty {
-            let desc = candidates.prefix(3).map { "t\($0.timeOffset)/f\($0.freqOffset)/s\(Int($0.score))" }.joined(separator: " ")
+            let desc = candidates.prefix(3).map { "t\($0.timeOffset)/s\($0.timeSub)/f\($0.freqOffset)/\($0.freqSub)/\(Int($0.score))" }.joined(separator: " ")
             print("[DigiSuite FT8] candidates: \(desc)")
         }
         #endif
-        let noise = waterfallNoise(window)
+        let noise = waterfallNoise(startBlock: startBlock, blockCount: blockCount)
         var results: [(text: String, snr: Int?)] = []
         var seen: Set<String> = []
         for candidate in candidates {
             if results.count >= maxCandidates { break }
-            guard let (text, payload) = decodeCandidate(window, candidate) else { continue }
+            guard let (text, payload) = decodeCandidate(candidate, startBlock: startBlock, blockCount: blockCount) else { continue }
             if !text.isEmpty && !seen.contains(text) {
                 seen.insert(text)
                 let tones = FT8Encoder.tonesForPayload(payload)
-                let snr = Int(signalSnr(window, candidate: candidate, tones: tones, noise: noise).rounded())
+                let snr = Int(signalSnr(candidate, tones: tones, noise: noise, startBlock: startBlock, blockCount: blockCount).rounded())
                 results.append((text, snr))
             }
         }
         return results
     }
 
-    /// Median cell power (linear) over the whole slot, as the SNR noise floor.
-    private func waterfallNoise(_ window: [[Float]]) -> Float {
+    /// Median cell power (linear) over the slot, as the SNR noise floor.
+    private func waterfallNoise(startBlock: Int, blockCount: Int) -> Float {
         var values: [Float] = []
-        values.reserveCapacity(window.count * numBins)
-        for row in window { values.append(contentsOf: row) }
+        values.reserveCapacity(blockCount * numBins)
+        for b in 0..<blockCount {
+            let base = (startBlock + b - storedStart) * blockStride
+            for bin in 0..<numBins { values.append(waterfall[base + bin]) }
+        }
         guard !values.isEmpty else { return Float(pow(10.0, -12.0)) }
         values.sort()
         let medianDB = values[values.count / 2]
         return Float(pow(10.0, Double(medianDB) / 10.0))
     }
 
-    /// Signal-to-noise ratio in dB, referenced to a 2500 Hz bandwidth (as WSJT-X
-    /// reports it), from the average cell power over the message's 79 tones.
-    private func signalSnr(_ window: [[Float]], candidate: Candidate, tones: [UInt8], noise: Float) -> Float {
+    private func signalSnr(_ candidate: Candidate, tones: [UInt8], noise: Float,
+                           startBlock: Int, blockCount: Int) -> Float {
         var sum = 0.0
         var n = 0
         for k in 0..<tones.count {
-            let row = candidate.timeOffset + k
+            let block = candidate.timeOffset + k
             let bin = candidate.freqOffset + Int(tones[k])
-            if row < 0 || row >= window.count || bin < 0 || bin >= numBins { continue }
-            sum += pow(10.0, Double(window[row][bin]) / 10.0)
+            if block < startBlock || block >= startBlock + blockCount || bin < 0 || bin >= numBins { continue }
+            let db = magnitude(block: block, timeSub: candidate.timeSub, freqSub: candidate.freqSub, bin: bin)
+            sum += pow(10.0, Double(db) / 10.0)
             n += 1
         }
         guard n > 0, noise > 0 else { return -30 }
@@ -202,14 +227,8 @@ final class FT8Decoder: ReceiveModem {
         return Float(max(-30, snr))
     }
 
-    private struct Candidate {
-        var score: Float
-        var timeOffset: Int
-        var freqOffset: Int
-    }
-
-    private func findCandidates(_ window: [[Float]]) -> [Candidate] {
-        let maxTimeOffset = window.count - symbolsPerMessage
+    private func findCandidates(startBlock: Int, blockCount: Int) -> [Candidate] {
+        let maxTimeOffset = blockCount - symbolsPerMessage
         let maxFreqOffset = numBins - 8
         var heap: [Candidate] = []
 
@@ -223,32 +242,39 @@ final class FT8Decoder: ReceiveModem {
             }
         }
 
-        for timeOffset in 0...maxTimeOffset {
-            for freqOffset in 0...maxFreqOffset {
-                let score = syncScore(window, timeOffset: timeOffset, freqOffset: freqOffset)
-                if score > 0 {
-                    push(Candidate(score: score, timeOffset: timeOffset, freqOffset: freqOffset))
+        for timeSub in 0..<timeOSR {
+            for freqSub in 0..<freqOSR {
+                for timeOffset in 0...maxTimeOffset {
+                    for freqOffset in 0...maxFreqOffset {
+                        let score = syncScore(block: startBlock + timeOffset, timeSub: timeSub,
+                                              freqSub: freqSub, freqOffset: freqOffset)
+                        if score > 0 {
+                            push(Candidate(score: score, timeOffset: startBlock + timeOffset,
+                                           timeSub: timeSub, freqOffset: freqOffset, freqSub: freqSub))
+                        }
+                    }
                 }
             }
         }
         return heap.sorted { $0.score > $1.score }
     }
 
-    private func syncScore(_ window: [[Float]], timeOffset: Int, freqOffset: Int) -> Float {
+    private func syncScore(block: Int, timeSub: Int, freqSub: Int, freqOffset: Int) -> Float {
         var score: Float = 0
         var count = 0
+        let upper = storedStart + blockDates.count
         for m in 0..<FT8Constants.numSync {
             for k in 0..<FT8Constants.syncLength {
-                let block = FT8Constants.syncOffset * m + k
-                let row = timeOffset + block
-                if row < 0 || row >= window.count { continue }
+                let blockOffset = FT8Constants.syncOffset * m + k
+                let row = block + blockOffset
+                if row < 0 || row >= upper { continue }
                 let sm = Int(FT8Constants.costas[k])
-                let mag = window[row][freqOffset + sm]
-                if sm > 0 { score += mag - window[row][freqOffset + sm - 1]; count += 1 }
-                if sm < 7 { score += mag - window[row][freqOffset + sm + 1]; count += 1 }
-                if k > 0 && row > 0 { score += mag - window[row - 1][freqOffset + sm]; count += 1 }
-                if k + 1 < FT8Constants.syncLength && row + 1 < window.count {
-                    score += mag - window[row + 1][freqOffset + sm]; count += 1
+                let mag = magnitude(block: row, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + sm)
+                if sm > 0 { score += mag - magnitude(block: row, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + sm - 1); count += 1 }
+                if sm < 7 { score += mag - magnitude(block: row, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + sm + 1); count += 1 }
+                if k > 0 && row > 0 { score += mag - magnitude(block: row - 1, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + sm); count += 1 }
+                if k + 1 < FT8Constants.syncLength && row + 1 < upper {
+                    score += mag - magnitude(block: row + 1, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + sm); count += 1
                 }
             }
         }
@@ -257,17 +283,18 @@ final class FT8Decoder: ReceiveModem {
 
     // MARK: - Decode a candidate
 
-    private func decodeCandidate(_ window: [[Float]], _ candidate: Candidate) -> (text: String, payload: [UInt8])? {
+    private func decodeCandidate(_ candidate: Candidate, startBlock: Int, blockCount: Int) -> (text: String, payload: [UInt8])? {
         var log174 = [Float](repeating: 0, count: FT8Constants.ldpcN)
 
         for k in 0..<FT8Constants.nd {
             let symIdx = k + (k < 29 ? 7 : 14)
-            let row = candidate.timeOffset + symIdx
+            let block = candidate.timeOffset + symIdx
             let bitIdx = 3 * k
-            if row < 0 || row >= window.count {
+            if block < startBlock || block >= startBlock + blockCount {
                 log174[bitIdx] = 0; log174[bitIdx + 1] = 0; log174[bitIdx + 2] = 0
             } else {
-                extractSymbol(window[row], freqOffset: candidate.freqOffset, logl: &log174, bitIdx: bitIdx)
+                extractSymbol(block: block, timeSub: candidate.timeSub, freqSub: candidate.freqSub,
+                              freqOffset: candidate.freqOffset, logl: &log174, bitIdx: bitIdx)
             }
         }
 
@@ -290,9 +317,9 @@ final class FT8Decoder: ReceiveModem {
         return (FT8Message.decode(payload, hashes: &hashes), payload)
     }
 
-    private func extractSymbol(_ row: [Float], freqOffset: Int, logl: inout [Float], bitIdx: Int) {
+    private func extractSymbol(block: Int, timeSub: Int, freqSub: Int, freqOffset: Int, logl: inout [Float], bitIdx: Int) {
         var s2 = [Float](repeating: 0, count: 8)
-        for j in 0..<8 { s2[j] = row[freqOffset + Int(FT8Constants.gray[j])] }
+        for j in 0..<8 { s2[j] = magnitude(block: block, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + Int(FT8Constants.gray[j])) }
 
         func max4(_ a: Float, _ b: Float, _ c: Float, _ d: Float) -> Float {
             return max(max(a, b), max(c, d))

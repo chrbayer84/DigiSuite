@@ -1,5 +1,9 @@
 # Repository Agent Instructions
 
+## Local instructions
+
+Before starting work, check for `AGENTS-local.md` in the repository root and follow any additional local instructions it contains.
+
 ## Product direction
 
 The iOS application in `DigiSuite/` is a radio modem app. Treat existing DigiSuite code as a project skeleton only. Its ON4KST chat, push notifications, and backend integration are not product requirements unless the user explicitly brings them back into scope.
