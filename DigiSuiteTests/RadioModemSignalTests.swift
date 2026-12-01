@@ -30,6 +30,46 @@ final class RadioModemSignalTests: XCTestCase {
         XCTAssertEqual(samples?.count, expected)
     }
 
+    func testFT8DecoderDecodesEncodedAudio() {
+        let sampleRate = 12_000.0
+        let message = "CQ W9XYZ EN37"
+        guard let audio = try? FT8Encoder.encode(message: message, sampleRate: sampleRate, amplitude: 0.5) else {
+            XCTFail("Could not encode FT8 audio")
+            return
+        }
+
+        // Align the stream to a UTC 15-second slot boundary so the decoder's slot math is
+        // deterministic, and place the signal in the second slot (the first full slot is
+        // skipped because there is no pre-slot history to open the window).
+        let slotBoundary: Double = 1_700_000_010 // divisible by 15
+        let streamStart = Date(timeIntervalSince1970: slotBoundary)
+        let leadIn = Int((15.5 * sampleRate).rounded())
+        let tail = Int((6.0 * sampleRate).rounded())
+        var stream = [Float](repeating: 0, count: leadIn)
+        stream.append(contentsOf: audio)
+        stream.append(contentsOf: [Float](repeating: 0, count: tail))
+
+        let decoder = FT8Decoder()
+        var events: [ReceiveEvent] = []
+        var sampleIndex = 0
+        let chunkSize = 1_200
+        while sampleIndex < stream.count {
+            let end = min(stream.count, sampleIndex + chunkSize)
+            let chunk = AudioChunk(samples: Array(stream[sampleIndex..<end]),
+                                   sampleRate: 12_000,
+                                   startSample: Int64(sampleIndex),
+                                   startDate: streamStart.addingTimeInterval(Double(sampleIndex) / sampleRate))
+            events += decoder.consume(chunk)
+            sampleIndex = end
+        }
+
+        let decoded = events.compactMap { event -> String? in
+            if case .decodedText(let text) = event { return text.text }
+            return nil
+        }
+        XCTAssertTrue(decoded.contains(message), "FT8 decoder produced \(decoded)")
+    }
+
     func testSpectrumAnalyzerFinds1500HzToneAcrossChunkBoundaries() {
         let analyzer = SpectrumAnalyzer(sampleRate: 12_000, transformSize: 256, hopSize: 384)
         let audio = tone(frequency: 1_500, duration: 0.032, amplitude: 0.8)
