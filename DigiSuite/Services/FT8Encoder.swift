@@ -24,7 +24,8 @@ enum FT8Encoder {
     static let baseFrequency = 1500.0
     static let toneSpacing = 6.25
 
-    static func encode(message: String, sampleRate: Double, amplitude: Float) throws -> [Float] {
+    static func encode(message: String, sampleRate: Double, amplitude: Float,
+                       frequency: Double = baseFrequency) throws -> [Float] {
         guard let payload = FT8Message.encode(message) else {
             throw FT8EncodeError.invalidMessage
         }
@@ -34,8 +35,8 @@ enum FT8Encoder {
         output.reserveCapacity(tones.count * samplesPerSymbol)
         var phase = 0.0
         for tone in tones {
-            let frequency = baseFrequency + Double(tone) * toneSpacing
-            let step = 2 * .pi * frequency / sampleRate
+            let toneFrequency = frequency + Double(tone) * toneSpacing
+            let step = 2 * .pi * toneFrequency / sampleRate
             for _ in 0..<samplesPerSymbol {
                 output.append(amplitude * Float(sin(phase)))
                 phase += step

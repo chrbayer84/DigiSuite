@@ -131,6 +131,16 @@ final class RadioModemViewModel: ObservableObject {
     }() {
         didSet { UserDefaults.standard.set(pttToneFrequency, forKey: "pttToneFrequency") }
     }
+    @Published var ft8TXPeriod: FT8TransmitPeriod =
+        FT8TransmitPeriod(rawValue: UserDefaults.standard.string(forKey: "ft8TXPeriod") ?? "") ?? .even {
+        didSet { UserDefaults.standard.set(ft8TXPeriod.rawValue, forKey: "ft8TXPeriod") }
+    }
+    @Published var ft8TXFrequency: Double = {
+        let stored = UserDefaults.standard.double(forKey: "ft8TXFrequency")
+        return (200...2999).contains(stored) ? stored : 1500
+    }() {
+        didSet { UserDefaults.standard.set(ft8TXFrequency, forKey: "ft8TXFrequency") }
+    }
     @Published var callsign: String = UserDefaults.standard.string(forKey: "operatorCallsign") ?? "" {
         didSet { UserDefaults.standard.set(callsign, forKey: "operatorCallsign") }
     }
@@ -221,7 +231,6 @@ final class RadioModemViewModel: ObservableObject {
     let history = RadioHistoryStore()
     private let capture = RadioAudioCaptureService()
     private let player = RadioAudioPlayer()
-    private let ft8Transmitter = FT8Transmitter()
     private let receivePipeline = RadioReceivePipeline()
     private let locationService = LocationService()
     private var activePictureID: UUID?
@@ -388,10 +397,12 @@ final class RadioModemViewModel: ObservableObject {
         if listening { stopReceive() }
         transmitting = true
         status = .synchronizing
-        let transmitter = self.ft8Transmitter
+        let frequency = ft8TXFrequency
+        let periodIsEven = ft8TXPeriod.slotIsEven
         let rightToneHz: Double? = pttToneEnabled ? pttToneFrequency : nil
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, transmitter] in
-            let samples = (try? transmitter.encode(message, sampleRate: 12_000, amplitude: 0.35)) ?? []
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let samples = (try? FT8Encoder.encode(message: message, sampleRate: 12_000,
+                                                  amplitude: 0.35, frequency: frequency)) ?? []
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 guard self.transmitting else { return }
@@ -401,8 +412,13 @@ final class RadioModemViewModel: ObservableObject {
                     return
                 }
                 let now = Date().timeIntervalSince1970
-                let boundary = ceil(now / 15.0) * 15.0
-                let delay = max(0, boundary - now)
+                var boundary = ceil(now / 15.0) * 15.0
+                let slotIndex = Int((boundary / 15.0).rounded())
+                if (slotIndex % 2 == 0) != periodIsEven {
+                    boundary += 15.0
+                }
+                // FT8 transmissions begin 0.5 s after the start of the period.
+                let delay = max(0, boundary + 0.5 - now)
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     guard let self, self.transmitting else { return }
                     self.status = .receiving(mode: "Transmitting FT8", line: 0, totalLines: 0)
@@ -889,6 +905,27 @@ private struct TransmitTab: View {
                     }
                 }
 
+                Section {
+                    Button {
+                        if model.transmitting {
+                            model.stopTransmit()
+                        } else if model.selectedMode == .ft8 {
+                            model.transmitFT8(message: model.ft8TXMessage)
+                        } else if let image {
+                            model.transmit(image: image, overlay: overlay)
+                        }
+                    } label: {
+                        RadioButtonLabel(text: model.transmitting ? "Stop" : "TX", isActive: model.transmitting, color: .red, fillWidth: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.transmitting && (
+                        (model.selectedMode == .robot36 && image == nil) ||
+                        (model.selectedMode == .ft8 && model.callsign.trimmingCharacters(in: .whitespaces).isEmpty)
+                    ))
+                    Text("Audio plays through the active iOS output route. Radio PTT is not configured.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
                 if model.selectedMode == .ft8 {
                     Section("FT8 message") {
                         Picker("TX message", selection: $model.txMessageNumber) {
@@ -905,7 +942,21 @@ private struct TransmitTab: View {
                         Text(model.ft8TXMessage)
                             .font(.system(.footnote, design: .monospaced))
                             .foregroundStyle(.secondary)
-                        Text("Transmitted at the next 15-second UTC slot. Tap a decoded message to fill the DX call and report.")
+                        Text("Tap a decoded message to fill the DX call and report.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Section("FT8 transmit") {
+                        Picker("TX period", selection: $model.ft8TXPeriod) {
+                            ForEach(FT8TransmitPeriod.allCases) { period in
+                                Text(period.title).tag(period)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Slider(value: $model.ft8TXFrequency, in: 200...2999, step: 1)
+                            Text("Passband frequency: \(Int(model.ft8TXFrequency)) Hz")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text("Transmits in the next \(model.ft8TXPeriod.title) 15-second UTC slot, 0.5 s after the period starts.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
@@ -929,27 +980,6 @@ private struct TransmitTab: View {
                         }
                         .disabled(image == nil)
                     }
-                }
-
-                Section {
-                    Button {
-                        if model.transmitting {
-                            model.stopTransmit()
-                        } else if model.selectedMode == .ft8 {
-                            model.transmitFT8(message: model.ft8TXMessage)
-                        } else if let image {
-                            model.transmit(image: image, overlay: overlay)
-                        }
-                    } label: {
-                        RadioButtonLabel(text: model.transmitting ? "Stop" : "TX", isActive: model.transmitting, color: .red, fillWidth: true)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!model.transmitting && (
-                        (model.selectedMode == .robot36 && image == nil) ||
-                        (model.selectedMode == .ft8 && model.callsign.trimmingCharacters(in: .whitespaces).isEmpty)
-                    ))
-                    Text("Audio plays through the active iOS output route. Radio PTT is not configured.")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Transmit")

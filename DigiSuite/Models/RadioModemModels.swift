@@ -202,3 +202,21 @@ enum Maidenhead {
         Character(UnicodeScalar(code)!)
     }
 }
+
+/// Which 15-second UTC slot an FT8 transmission uses. "Even"/1st starts on an even
+/// 15-second boundary (:00 and :30); "odd"/2nd is the following slot (:15 and :45).
+enum FT8TransmitPeriod: String, CaseIterable, Identifiable {
+    case even
+    case odd
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .even: return "1st / even"
+        case .odd: return "2nd / odd"
+        }
+    }
+
+    var slotIsEven: Bool { self == .even }
+}
