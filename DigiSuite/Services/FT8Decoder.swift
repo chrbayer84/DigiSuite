@@ -146,7 +146,27 @@ final class FT8Decoder: ReceiveModem {
         let windowBlocks = i1 - i0
 
         var events: [ReceiveEvent] = []
+        #if DEBUG
+        var peakDB: Float = -120
+        var floorDB: Float = -120
+        #endif
         if windowBlocks >= symbolsPerMessage {
+            #if DEBUG
+            // Strongest tone vs. median noise across the slot, in the FT8 audio band.
+            // Real signals should show a large peak-floor gap; a gap of only a few dB
+            // means the captured audio held nothing decodable.
+            floorDB = 10 * log10(max(waterfallNoise(startBlock: startBlock, blockCount: windowBlocks), Float(1e-12)))
+            let binWidth = rate / Double(fftSize) * Double(freqOSR)
+            let lowerBin = max(0, Int(200.0 / binWidth))
+            let upperBin = min(numBins - 1, Int(3000.0 / binWidth))
+            for b in 0..<windowBlocks {
+                let base = (startBlock + b - storedStart) * blockStride
+                for bin in lowerBin...upperBin {
+                    let value = waterfall[base + bin]
+                    if value > peakDB { peakDB = value }
+                }
+            }
+            #endif
             for (text, snr) in decodeWindow(startBlock: startBlock, blockCount: windowBlocks) {
                 events.append(.decodedText(DecodedText(mode: .ft8,
                                                        receivedAt: Date(timeIntervalSince1970: slotStart),
@@ -155,7 +175,7 @@ final class FT8Decoder: ReceiveModem {
         }
         trimBlocks(before: slotStart - 2.0)
         #if DEBUG
-        print("[DigiSuite FT8] slot \(Int(slotStart)) blocks=\(windowBlocks) decoded=\(events.count)")
+        print("[DigiSuite FT8] slot \(Int(slotStart)) blocks=\(windowBlocks) decoded=\(events.count) peak=\(Int(peakDB))dB floor=\(Int(floorDB))dB")
         #endif
         return events
     }
