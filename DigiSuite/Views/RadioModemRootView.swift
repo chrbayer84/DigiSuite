@@ -302,15 +302,23 @@ final class RadioModemViewModel: ObservableObject {
             return
         }
 
-        if last == "RRR" || last == "RR73" || (last == "73" && txSequenceProgress == .rogers) {
-            if txSequenceProgress == .rogers {
-                // QSO complete: WSJT-X ceases auto-TX here and arms the CQ message.
+        // WSJT-X's processMessage (mainwindow.cpp): RRR and RR73 always answer
+        // with Tx5 (our 73) — even if we already sent RRR (ROGERS). Only a plain
+        // "73" once we are in ROGERS/SIGNOFF ends the QSO without another TX.
+        // Completing on RRR would cancel the already-scheduled 73.
+        if last == "RRR" || last == "RR73" {
+            txSequenceStep = 5
+            txSequenceProgress = .signoff
+            return
+        }
+        if last == "73" {
+            if txSequenceProgress == .rogers || txSequenceProgress == .signoff {
+                // Their sign-off ends the QSO: cease auto-TX (WSJT-X sends nothing).
                 txSequenceStep = 6
                 completeTxSequence()
                 return
             }
-            txSequenceStep = 5
-            txSequenceProgress = .signoff
+            if tapped { justWorkThem() }
             return
         }
         if last.hasPrefix("R-") || last.hasPrefix("R+") {

@@ -181,6 +181,16 @@ so the same failure mode is recognized instantly if it reappears.
     slot when ours and < 2.5 s in (fire at its +0.5 lead-in, else immediately — the
     message still ends before the next slot's signals).
 
+16. **Auto-sequence stopped on RRR instead of sending 73.** The processMessage port
+    completed the QSO whenever a RRR/RR73 arrived while the progress was ROGERS
+    (we had already sent RRR), calling `completeTxSequence()` — which bumps the
+    generation and cancels the already-scheduled Tx5. WSJT-X's
+    `processMessage` (mainwindow.cpp) instead always answers RRR/RR73 with Tx5 (73),
+    regardless of progress; only a plain `73` received while in ROGERS/SIGNOFF ends
+    the QSO with no reply. Fixed to match: RRR/RR73 -> Tx5 73; plain 73 (ROGERS or
+    SIGNOFF) -> complete. Tapping the RRR worked only because the tap re-armed from a
+    different progress state.
+
 15. **Recurring compile-error classes** (no local compiler, so caught by the user's
     builds): `String` literal ranges need `ClosedRange<Character>` annotation;
     `ToolbarItemPlacement` is `.confirmationAction`; os_log interpolations need
