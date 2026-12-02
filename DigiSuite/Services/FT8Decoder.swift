@@ -149,7 +149,10 @@ final class FT8Decoder: ReceiveModem {
 
     private func decodeReadySlots() -> [ReceiveEvent] {
         guard let now = blockDates.last else { return [] }
-        let readySpan = slotSeconds + 2.4
+        // Decode once the slot's audio has fully arrived (~0.9 s after its last symbol),
+        // like the reference plugin's 500 ms late decode. The old 17.4 s hold decoded
+        // 3.4 s after the signal ended, costing the reply period's first half.
+        let readySpan = slotSeconds - 1.0
         let slotStart = floor((now - readySpan) / slotSeconds) * slotSeconds
         guard !decodedSlots.contains(slotStart) else { return [] }
         guard let first = blockDates.first, first <= slotStart - 1.6 else { return [] }

@@ -180,9 +180,11 @@ final class RadioModemViewModel: ObservableObject {
         selectedTab = index
     }
 
-    /// Tapping a decoded message fills the DX callsign and report, then shows Transmit.
-    /// The state changes and tab switch run without animation so the tab transition
-    /// does not animate simultaneously with the Transmit form's layout change.
+    /// Tapping a decoded message fills the DX callsign and report, pre-selects the
+    /// opposite TX period (a station heard in even slots listens in odd ones), then
+    /// shows Transmit. The state changes and tab switch run without animation so the
+    /// tab transition does not animate simultaneously with the Transmit form's layout
+    /// change.
     func prepareReply(to message: DecodedText) {
         var transaction = Transaction()
         transaction.disablesAnimations = true
@@ -194,6 +196,8 @@ final class RadioModemViewModel: ObservableObject {
                 report = String(format: "%+03d", Int32(clamping: snr))
             }
             txMessageNumber = 2
+            let slot = Int(message.receivedAt.timeIntervalSince1970 / 15.0)
+            ft8TXPeriod = slot % 2 == 0 ? .odd : .even
             selectedTab = 1
         }
     }
@@ -672,6 +676,7 @@ private struct RadioButtonLabel: View {
 private struct ReceiveTab: View {
     @ObservedObject var model: RadioModemViewModel
     var onSelectMessage: (DecodedText) -> Void
+    @State private var showLevelHelp = false
 
     var body: some View {
         NavigationStack {
@@ -702,6 +707,15 @@ private struct ReceiveTab: View {
                             .font(.caption2).monospacedDigit().lineLimit(1)
                             .foregroundStyle(levelColor)
                     }
+                    Button {
+                        showLevelHelp = true
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Audio level guidance")
                     Spacer()
                     Label(model.inputName, systemImage: "mic.fill")
                         .font(.caption2).lineLimit(1).foregroundStyle(.secondary)
@@ -715,6 +729,7 @@ private struct ReceiveTab: View {
                 }
             }
             .padding()
+            .sheet(isPresented: $showLevelHelp) { levelHelp }
             .navigationTitle("Radio Modem")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -856,6 +871,30 @@ private struct ReceiveTab: View {
         if model.inputLevelDBFS > -70 { return .green }
         return .secondary
     }
+
+    private var levelHelp: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("1. Set the iPhone's headphone volume to about half.")
+                    Text("2. With no signal on the radio, tune the radio's AF volume until the level meter reads around −45 dBFS.")
+                        .padding(.bottom, -4)
+                    Text("Anywhere from −60 to −35 dBFS works. A lower floor is fine as long as signals still stand clearly above it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("3. Strong signals should peak below −6 dBFS. If the meter turns red, turn the radio's volume down — clipping distorts the tones and blocks decoding.")
+                    Divider()
+                    Text("Transmit: with an audio interface cable, the PTT tone follows the iPhone's output volume. If the radio does not key, raise that volume until it keys reliably.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+            .navigationTitle("Audio Level Setup")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium])
+    }
 }
 
 private struct WaterfallCanvas: View {
@@ -928,8 +967,13 @@ private struct TransmitTab: View {
                         (model.selectedMode == .robot36 && image == nil) ||
                         (model.selectedMode == .ft8 && model.callsign.trimmingCharacters(in: .whitespaces).isEmpty)
                     ))
-                    Text("Audio plays through the active iOS output route. Radio PTT is not configured.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if model.pttToneEnabled {
+                        Text("Keys the radio via a \(Int(model.pttToneFrequency)) Hz tone on the right channel; the FT8 audio plays on the left.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("Audio plays through the active iOS output route. Radio PTT is not configured.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
 
                 if model.selectedMode == .ft8 {
