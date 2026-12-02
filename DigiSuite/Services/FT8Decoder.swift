@@ -42,7 +42,10 @@ final class FT8Decoder: ReceiveModem {
     private var streamStartDate: Date?
 
     private var hashes: [UInt32: String] = [:]
-    private var decodedSlots: Set<Double> = []
+    // The slot grid, GridTracker-collector style (mmdFtx.js): anchored once when
+    // audio begins, advanced by whole slots, never recomputed from the clock.
+    private var nextSlotStart: Double = 0
+    private var haveSlotGrid = false
 
     init() {
         let fftSize = self.fftSize
@@ -61,7 +64,7 @@ final class FT8Decoder: ReceiveModem {
         storedStart = 0
         streamStartDate = nil
         hashes.removeAll(keepingCapacity: true)
-        decodedSlots.removeAll(keepingCapacity: true)
+        haveSlotGrid = false
         return []
     }
 
@@ -79,6 +82,7 @@ final class FT8Decoder: ReceiveModem {
             waterfall.removeAll(keepingCapacity: true)
             blockDates.removeAll(keepingCapacity: true)
             storedStart = 0
+            haveSlotGrid = false
             streamStartDate = anchor
         } else if streamStartDate == nil {
             streamStartDate = anchor
@@ -151,20 +155,37 @@ final class FT8Decoder: ReceiveModem {
     private func decodeReadySlots() -> [ReceiveEvent] {
         guard let now = blockDates.last else { return [] }
         // Decode once the slot's audio has fully arrived (~0.9 s after its last symbol),
-        // like the reference plugin's 500 ms late decode. The old 17.4 s hold decoded
-        // 3.4 s after the signal ended, costing the reply period's first half.
+        // like the reference plugin's 500 ms late decode.
         let readySpan = slotSeconds - 1.0
-        let slotStart = floor((now - readySpan) / slotSeconds) * slotSeconds
-        guard !decodedSlots.contains(slotStart) else { return [] }
+
+        // GridTracker's collector (mmdFtx.js): the grid is anchored once when audio
+        // begins and stepped by whole slots — the arriving audio only triggers. If
+        // the grid ever falls out of reach of the audio we actually hold, snap it
+        // back so decoding resumes instead of silently skipping every later slot.
+        if !haveSlotGrid {
+            let first = blockDates.first ?? now
+            nextSlotStart = ceil(first / slotSeconds) * slotSeconds
+            haveSlotGrid = true
+        } else if now - nextSlotStart >= 2.0 * slotSeconds {
+            nextSlotStart = ceil((now - readySpan) / slotSeconds) * slotSeconds
+        }
+
+        var events: [ReceiveEvent] = []
+        while now >= nextSlotStart + readySpan {
+            events += decodeSlot(startingAt: nextSlotStart)
+            nextSlotStart += slotSeconds
+        }
+        return events
+    }
+
+    private func decodeSlot(startingAt slotStart: Double) -> [ReceiveEvent] {
         // Reception may have resumed just before the slot (the reply cycle restarts
         // capture only ~0.2 s after our transmission ends). The window clips to
         // whatever audio exists, so only require that we were receiving before the
         // message itself starts at slotStart + 0.5.
         guard let first = blockDates.first, first < slotStart + 0.5 else { return [] }
-        decodedSlots.insert(slotStart)
-
         let startTime = slotStart - 1.6
-        let endTime = slotStart + readySpan
+        let endTime = slotStart + slotSeconds - 1.0
         var i0 = 0
         while i0 < blockDates.count && blockDates[i0] < startTime { i0 += 1 }
         var i1 = i0
