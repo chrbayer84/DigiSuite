@@ -263,20 +263,6 @@ so the same failure mode is recognized instantly if it reappears.
     `RadioAudioPlayer.stop()` is now a no-op when idle — its teardown deactivates
     the shared session, which would otherwise kill a running capture.
 
-20. **The same TX crash still happened after the full-duplex graph.** Field log: the
-    engine wedged, the watchdog restarted it, and the next `play()` still threw
-    "player started when in a disconnected state" — because
-    `restartForConfigurationChange` and `resumeAfterInterruption` started the engine
-    without re-asserting the transmit graph, so an engine restart could leave the
-    player detached while `isRunning` stayed true. Fixes: (a) every engine (re)start
-    path now calls `reconnectTransmitGraph()` (attach player, player -> mixer, mixer
-    -> output) before `engine.start()`; (b) `playTransmission`/`RadioAudioPlayer`
-    verify the graph via `outputConnectionPoints(for:outputBus:)` and reconnect (or
-    throw `AudioServiceError.playerUnavailable`) instead of ever calling `play()` on a
-    disconnected node, which is an uncatchable ObjC exception; (c) the TX completion
-    closure referenced the file-level `radioAudioEngineQueue` through `self?.`, which
-    does not compile — now referenced directly.
-
 ## Open issues
 
 - **Field verification pending** for this round (feed suppression + engine-resident
