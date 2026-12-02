@@ -4,6 +4,8 @@
 
 Before starting work, check for `AGENTS-local.md` in the repository root and follow any additional local instructions it contains.
 
+Read [`IMPLEMENTATION_LOG.md`](IMPLEMENTATION_LOG.md) before touching modem, decoder, DSP, audio-session, or sequencing code: it records the app's current architecture, the field-debugged failure modes and their fixes (why, not just what), the no-local-toolchain constraint, the build/test command, and the open issues. Update it when finishing significant work so the next session starts from the real state.
+
 ## Product direction
 
 The iOS application in `DigiSuite/` is a radio modem app. Treat existing DigiSuite code as a project skeleton only. Its ON4KST chat, push notifications, and backend integration are not product requirements unless the user explicitly brings them back into scope.
