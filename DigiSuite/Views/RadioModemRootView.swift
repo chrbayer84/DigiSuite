@@ -515,10 +515,6 @@ final class RadioModemViewModel: ObservableObject {
                 }
             }
         }
-                    self.apply(output.events)
-                }
-            }
-        }
         capture.onLevel = { [weak self] peak in
             DispatchQueue.main.async {
                 self?.inputLevelDBFS = peak > 0 ? 20.0 * log10(Double(peak)) : -120
