@@ -88,7 +88,7 @@ final class RadioHistoryStore: ObservableObject {
         }
     }
 
-    private func write(_ entries: [StoredEntry]) {
+    nonisolated private func write(_ entries: [StoredEntry]) {
         do {
             let data = try encoder.encode(entries)
             try data.write(to: indexURL, options: .atomic)

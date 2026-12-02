@@ -486,7 +486,8 @@ final class RadioModemViewModel: ObservableObject {
         var pendingRows: [SpectrumRow] = []
         var pendingEvents: [ReceiveEvent] = []
         var flushScheduled = false
-        capture.onAudio = { chunk in
+        capture.onAudio = { [weak self] chunk in
+            guard let self else { return }
             decodeQueue.async {
                 let output = pipeline.process(chunk)
                 flushLock.lock()
@@ -496,7 +497,7 @@ final class RadioModemViewModel: ObservableObject {
                 flushScheduled = true
                 flushLock.unlock()
                 guard shouldScheduleFlush else { return }
-                DispatchQueue.main.async { [weak self] in
+                DispatchQueue.main.async {
                     flushLock.lock()
                     let rows = pendingRows
                     let events = pendingEvents
@@ -504,7 +505,6 @@ final class RadioModemViewModel: ObservableObject {
                     pendingEvents.removeAll()
                     flushScheduled = false
                     flushLock.unlock()
-                    guard let self else { return }
                     for row in rows {
                         self.waterfallRows.insert(row.decibels, at: 0)
                     }

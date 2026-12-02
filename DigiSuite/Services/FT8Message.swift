@@ -576,7 +576,7 @@ enum FT8Message {
 
         let igrid4 = packGrid(extra)
         var n29a = (n28a << 1) | UInt32(ipa)
-        var n29b = (n28b << 1) | UInt32(ipb)
+        let n29b = (n28b << 1) | UInt32(ipb)
         if callTo.hasSuffix("/R") {
             n29a |= 1
         } else if callTo.hasSuffix("/P") {
