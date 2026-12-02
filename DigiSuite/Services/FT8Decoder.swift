@@ -188,7 +188,7 @@ final class FT8Decoder: ReceiveModem {
         // whatever audio exists, so only require that we were receiving before the
         // message itself starts at slotStart + 0.5.
         guard let first = blockDates.first, first < slotStart + 0.5 else {
-            ft8Log.warning("slot \(Int(slotStart)) skipped: audio starts at \(Int(blockDates.first?.timeIntervalSince1970 ?? -1))")
+            ft8Log.warning("slot \(Int(slotStart)) skipped: audio starts at \(Int(blockDates.first ?? -1))")
             return []
         }
         let startTime = slotStart - 1.6
