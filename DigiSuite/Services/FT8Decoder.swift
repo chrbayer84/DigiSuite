@@ -21,6 +21,12 @@ final class FT8Decoder: ReceiveModem {
     private let maxCandidates = 10
     private let ldpcIterations = 20
 
+    // Candidate search band, matching the reference plugin's ft8_init(100, 4000)
+    // (monitor.c's min_bin/f_max restriction). 6.25 Hz bins: 16 = 100 Hz, and
+    // 633 keeps the highest tone (freqOffset + 7) at or below 4000 Hz.
+    private let minSearchBin = 16
+    private let maxSearchBin = 633
+
     private let resampler = StreamingAudioResampler(targetRate: 12_800)
     private let fftSetup: FFTSetup
     private let window: [Float]
@@ -262,7 +268,7 @@ final class FT8Decoder: ReceiveModem {
 
     private func findCandidates(startBlock: Int, blockCount: Int) -> [Candidate] {
         let maxTimeOffset = blockCount - symbolsPerMessage
-        let maxFreqOffset = numBins - 8
+        let firstRow = startBlock - storedStart
         var heap: [Candidate] = []
 
         func push(_ candidate: Candidate) {
@@ -276,11 +282,13 @@ final class FT8Decoder: ReceiveModem {
         }
 
         for timeSub in 0..<timeOSR {
+            let plane = timeSub * (freqOSR * numBins)
             for freqSub in 0..<freqOSR {
+                let planeOffset = plane + freqSub * numBins
                 for timeOffset in 0...maxTimeOffset {
-                    for freqOffset in 0...maxFreqOffset {
-                        let score = syncScore(block: startBlock + timeOffset, timeSub: timeSub,
-                                              freqSub: freqSub, freqOffset: freqOffset)
+                    let rowBase = firstRow + timeOffset
+                    for freqOffset in minSearchBin...maxSearchBin {
+                        let score = syncScore(rowBase: rowBase, planeOffset: planeOffset, freqOffset: freqOffset)
                         if score > 0 {
                             push(Candidate(score: score, timeOffset: startBlock + timeOffset,
                                            timeSub: timeSub, freqOffset: freqOffset, freqSub: freqSub))
@@ -292,22 +300,25 @@ final class FT8Decoder: ReceiveModem {
         return heap.sorted { $0.score > $1.score }
     }
 
-    private func syncScore(block: Int, timeSub: Int, freqSub: Int, freqOffset: Int) -> Float {
+    /// Costas sync score, identical in behavior to the reference ft8_sync_score but
+    /// indexing the waterfall directly: one row-base computation per symbol instead
+    /// of a bounds-checked accessor call per bin lookup.
+    private func syncScore(rowBase: Int, planeOffset: Int, freqOffset: Int) -> Float {
         var score: Float = 0
         var count = 0
-        let upper = storedStart + blockDates.count
+        let upper = blockDates.count
         for m in 0..<FT8Constants.numSync {
             for k in 0..<FT8Constants.syncLength {
-                let blockOffset = FT8Constants.syncOffset * m + k
-                let row = block + blockOffset
+                let row = rowBase + FT8Constants.syncOffset * m + k
                 if row < 0 || row >= upper { continue }
+                let base = row * blockStride + planeOffset + freqOffset
                 let sm = Int(FT8Constants.costas[k])
-                let mag = magnitude(block: row, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + sm)
-                if sm > 0 { score += mag - magnitude(block: row, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + sm - 1); count += 1 }
-                if sm < 7 { score += mag - magnitude(block: row, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + sm + 1); count += 1 }
-                if k > 0 && row > 0 { score += mag - magnitude(block: row - 1, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + sm); count += 1 }
+                let mag = waterfall[base + sm]
+                if sm > 0 { score += mag - waterfall[base + sm - 1]; count += 1 }
+                if sm < 7 { score += mag - waterfall[base + sm + 1]; count += 1 }
+                if k > 0 && row > 0 { score += mag - waterfall[base + sm - blockStride]; count += 1 }
                 if k + 1 < FT8Constants.syncLength && row + 1 < upper {
-                    score += mag - magnitude(block: row + 1, timeSub: timeSub, freqSub: freqSub, bin: freqOffset + sm); count += 1
+                    score += mag - waterfall[base + sm + blockStride]; count += 1
                 }
             }
         }

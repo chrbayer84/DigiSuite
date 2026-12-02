@@ -235,12 +235,23 @@ final class RadioAudioCaptureService {
             guard !drained.samples.isEmpty || drained.lost > 0 else { return }
             var input = drained.samples
             if drained.lost > 0 {
-                // Audio was overwritten while the drain was stalled. Insert silence for
-                // the lost span so downstream slot timing stays anchored to wall-clock.
-                input.insert(contentsOf: [Float](repeating: 0, count: drained.lost), at: 0)
-                #if DEBUG
-                print("[DigiSuite] buffer overflow: ~\(Int(Double(drained.lost) / self.inputRate * 1000)) ms of audio lost, silence inserted")
-                #endif
+                let lostSeconds = Double(drained.lost) / inputRate
+                if lostSeconds <= 1.0 {
+                    // Audio was overwritten while the drain was stalled. Insert silence for
+                    // the lost span so downstream slot timing stays anchored to wall-clock.
+                    input.insert(contentsOf: [Float](repeating: 0, count: drained.lost), at: 0)
+                    #if DEBUG
+                    print("[DigiSuite] buffer overflow: ~\(Int(lostSeconds * 1000)) ms of audio lost, silence inserted")
+                    #endif
+                } else {
+                    // A stall this long cannot be bridged by feeding the lost span through
+                    // the pipeline as silence: that just multiplies the backlog. Drop it and
+                    // re-anchor; the FT8 decoder detects the jump and clears its history.
+                    streamStartDate = Date().addingTimeInterval(-Double(totalOutputSamples) / 12_000)
+                    #if DEBUG
+                    print("[DigiSuite] buffer overflow: ~\(Int(lostSeconds * 1000)) ms of audio lost, stream re-anchored")
+                    #endif
+                }
             }
             var peak: Float = 0
             for value in input {

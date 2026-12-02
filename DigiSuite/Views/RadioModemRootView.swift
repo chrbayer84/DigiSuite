@@ -232,6 +232,7 @@ final class RadioModemViewModel: ObservableObject {
     private let capture = RadioAudioCaptureService()
     private let player = RadioAudioPlayer()
     private let receivePipeline = RadioReceivePipeline()
+    private let decodeQueue = DispatchQueue(label: "radio.receive.decode", qos: .userInitiated)
     private let locationService = LocationService()
     private var activePictureID: UUID?
     private var activePictureWidth = 320
@@ -240,15 +241,20 @@ final class RadioModemViewModel: ObservableObject {
 
     init() {
         let pipeline = receivePipeline
-        capture.onAudio = { [weak self] chunk in
-            let output = pipeline.process(chunk)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                for row in output.spectrumRows {
-                    self.waterfallRows.insert(row.decibels, at: 0)
-                    if self.waterfallRows.count > 180 { self.waterfallRows.removeLast(self.waterfallRows.count - 180) }
+        let decodeQueue = self.decodeQueue
+        capture.onAudio = { chunk in
+            // Decode on its own serial queue so a heavy FT8 slot search can never
+            // stall the audio drain (which used to overflow and spiral).
+            decodeQueue.async {
+                let output = pipeline.process(chunk)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    for row in output.spectrumRows {
+                        self.waterfallRows.insert(row.decibels, at: 0)
+                        if self.waterfallRows.count > 180 { self.waterfallRows.removeLast(self.waterfallRows.count - 180) }
+                    }
+                    self.apply(output.events)
                 }
-                self.apply(output.events)
             }
         }
         capture.onLevel = { [weak self] peak in
