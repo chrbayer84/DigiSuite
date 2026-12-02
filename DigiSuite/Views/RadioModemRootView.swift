@@ -628,7 +628,6 @@ final class RadioModemViewModel: ObservableObject {
                 }
                 self.receivePipeline.setMode(self.selectedMode)
                 self.apply(self.receivePipeline.reset())
-                self.waterfallRows.removeAll()
                 self.activePictureID = nil
                 self.capture.start { [weak self] result in
                     DispatchQueue.main.async {
@@ -658,14 +657,13 @@ final class RadioModemViewModel: ObservableObject {
 
     /// Stops the capture and pipeline without touching the auto-sequence state, so
     /// the alternating TX/RX cycle can pause reception for a transmission and
-    /// resume it for the following receive period. The waterfall is cleared so no
-    /// stale received signals linger on screen through the transmission.
+    /// resume it for the following receive period. The waterfall keeps its rows and
+    /// simply stops advancing while we transmit, so the history stays visible.
     private func pauseReceiveForTransmission() {
         capture.stop()
         apply(receivePipeline.reset())
         listening = false
         inputLevelDBFS = -120
-        waterfallRows.removeAll()
     }
 
     func clearReceive() {
