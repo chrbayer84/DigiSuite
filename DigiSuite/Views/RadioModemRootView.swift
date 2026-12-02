@@ -335,13 +335,24 @@ final class RadioModemViewModel: ObservableObject {
     private func scheduleNextTxTransmission() {
         let generation = txSequenceGeneration
         let now = Date().timeIntervalSince1970
-        var boundary = ceil(now / 15.0) * 15.0
-        let slotIndex = Int((boundary / 15.0).rounded())
-        if (slotIndex % 2 == 0) != ft8TXPeriod.slotIsEven {
-            boundary += 15.0
+        // The slot containing 'now' can still carry the message: its 0.5 s lead-in may
+        // lie ahead, or we may join early enough that the message ends before the next
+        // slot's signals start (and the receiving station's DT stays in range).
+        let currentStart = floor(now / 15.0) * 15.0
+        let currentIndex = Int((currentStart / 15.0).rounded())
+        let currentIsMine = (currentIndex % 2 == 0) == ft8TXPeriod.slotIsEven
+        var boundary = currentStart
+        if !currentIsMine || now >= currentStart + 2.5 {
+            boundary = currentStart + 15.0
+            let slotIndex = Int((boundary / 15.0).rounded())
+            if (slotIndex % 2 == 0) != ft8TXPeriod.slotIsEven {
+                boundary += 15.0
+            }
         }
-        // FT8 transmissions begin 0.5 s after the start of the period.
-        let delay = max(0, boundary + 0.5 - now)
+        // FT8 transmissions begin 0.5 s after the slot start; if that moment already
+        // passed, start as soon as possible within the current slot.
+        let fireAt = min(max(now, boundary + 0.5), boundary + 2.5)
+        let delay = max(0, fireAt - now)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             self?.fireTxSequenceStep(generation: generation, boundary: boundary)
         }
