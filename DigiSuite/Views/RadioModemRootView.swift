@@ -154,9 +154,20 @@ final class RadioModemViewModel: ObservableObject {
     @Published var txMessageNumber = 1
     @Published private(set) var selectedTab = 0
 
+    // FT8 auto-sequencing (WSJT-X-style): step = current Tx message 1-6, progress
+    // drives the reply state machine, and the generation counter invalidates all
+    // pending scheduled work when the sequence halts or re-arms.
+    @Published private(set) var txSequenceActive = false
+    private var txSequenceStep = 1
+    private var txSequenceProgress = FT8QSOProgress.calling
+    private var txSequenceGeneration = 0
+    private var txSequenceLastDecode = Date()
+    private let txWatchdogSeconds: TimeInterval = 6 * 60
+
     var ft8TXMessage: String { ft8Message(for: txMessageNumber) }
 
-    /// TX1–TX6 templates, filled with my call/grid, the DX call and the report.
+    /// The six standard FT8 messages, numbered like WSJT-X's genStdMsgs:
+    /// Tx1 answers a CQ with our grid, Tx2/3 carry our report, Tx4/5/6 close the QSO.
     func ft8Message(for number: Int) -> String {
         let my = callsign.trimmingCharacters(in: .whitespaces)
         let myCall = my.isEmpty ? "<MYCALL>" : my
@@ -167,12 +178,12 @@ final class RadioModemViewModel: ObservableObject {
         let rptRaw = report.trimmingCharacters(in: .whitespaces)
         let rpt = rptRaw.isEmpty ? "-05" : rptRaw
         switch number {
-        case 1: return "CQ \(myCall) \(grid)"
+        case 1: return "\(dx) \(myCall) \(grid)"
         case 2: return "\(dx) \(myCall) \(rpt)"
         case 3: return "\(dx) \(myCall) R\(rpt)"
-        case 4: return "\(dx) \(myCall) RR73"
+        case 4: return "\(dx) \(myCall) RRR"
         case 5: return "\(dx) \(myCall) 73"
-        default: return "CQ DX \(myCall) \(grid)"
+        default: return "CQ \(myCall) \(grid)"
         }
     }
 
@@ -180,26 +191,246 @@ final class RadioModemViewModel: ObservableObject {
         selectedTab = index
     }
 
-    /// Tapping a decoded message fills the DX callsign and report, pre-selects the
-    /// opposite TX period (a station heard in even slots listens in odd ones), then
-    /// shows Transmit. The state changes and tab switch run without animation so the
-    /// tab transition does not animate simultaneously with the Transmit form's layout
-    /// change.
+    /// Tapping a decoded message arms a WSJT-X-style auto-sequence: the app stays on
+    /// the RX pane, transmits the reply in the next matching (opposite-parity) slot,
+    /// returns to receive for the following period, and advances through the
+    /// standard exchange until the QSO completes or the user halts. The state
+    /// changes run without animation so the pane does not visibly reflow.
     func prepareReply(to message: DecodedText) {
+        guard selectedMode == .ft8 else { return }
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             if let dx = Self.extractDXCallsign(from: message.text, myCall: callsign) {
                 dxCallsign = dx
             }
-            if let snr = message.snr {
-                report = String(format: "%+03d", Int32(clamping: snr))
-            }
-            txMessageNumber = 2
             let slot = Int(message.receivedAt.timeIntervalSince1970 / 15.0)
             ft8TXPeriod = slot % 2 == 0 ? .odd : .even
-            selectedTab = 1
+            ft8ProcessMessage(message, tapped: true)
         }
+        beginTxSequence()
+    }
+
+    /// Ports WSJT-X's processMessage reply decision (mainwindow.cpp): given a
+    /// decoded message, pick the next standard Tx message and advance the QSO
+    /// progress. Only messages addressed to my call from the DX partner drive the
+    /// automatic advance; a tapped message falls back to "just work them" (Tx1).
+    private func ft8ProcessMessage(_ message: DecodedText, tapped: Bool) {
+        if let snr = message.snr {
+            report = String(format: "%+03d", Int32(clamping: snr))
+        }
+        let my = callsign.trimmingCharacters(in: .whitespaces).uppercased()
+        let dx = dxCallsign.trimmingCharacters(in: .whitespaces).uppercased()
+        let words = message.text.split(separator: " ").map {
+            $0.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+        }
+        guard !my.isEmpty, words.count >= 3 else { return }
+        let toCall = words[0].uppercased()
+        let fromCall = words[1].uppercased()
+        let last = words.last?.uppercased() ?? ""
+
+        func justWorkThem() {
+            txSequenceStep = 1
+            txSequenceProgress = .replying
+        }
+
+        if tapped && (toCall == "CQ" || toCall == "QRZ") {
+            justWorkThem()
+            return
+        }
+        guard toCall == my || toCall == "DE" else {
+            if tapped { justWorkThem() }
+            return
+        }
+        guard fromCall == dx else {
+            if tapped { justWorkThem() }
+            return
+        }
+
+        if last == "RRR" || last == "RR73" || (last == "73" && txSequenceProgress == .rogers) {
+            if txSequenceProgress == .rogers {
+                // QSO complete: WSJT-X ceases auto-TX here and arms the CQ message.
+                txSequenceStep = 6
+                completeTxSequence()
+                return
+            }
+            txSequenceStep = 5
+            txSequenceProgress = .signoff
+            return
+        }
+        if last.hasPrefix("R-") || last.hasPrefix("R+") {
+            txSequenceStep = 4
+            txSequenceProgress = .rogers
+            return
+        }
+        if let value = Int(last), (-50...49).contains(value) {
+            txSequenceStep = 3
+            txSequenceProgress = .rogerReport
+            return
+        }
+        if Self.isFT8Grid(last) {
+            txSequenceStep = 2
+            txSequenceProgress = .report
+            return
+        }
+        if tapped { justWorkThem() }
+    }
+
+    private static func isFT8Grid(_ word: String) -> Bool {
+        let chars = Array(word)
+        guard chars.count == 4 else { return false }
+        let letters = ("A"..."R")
+        return letters.contains(chars[0]) && letters.contains(chars[1]) && chars[2].isNumber && chars[3].isNumber
+    }
+
+    // MARK: - FT8 auto-sequence engine
+
+    /// Arms the alternating TX/RX cycle. Reception pauses while transmitting (the
+    /// waterfall stops) and resumes just before each receiving period so replies
+    /// decode in the RX pane. The user stays on the RX pane throughout.
+    private func beginTxSequence() {
+        guard selectedMode == .ft8 else { return }
+        guard !callsign.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        if transmitting {
+            player.stop()
+            transmitting = false
+        }
+        txSequenceGeneration += 1
+        txSequenceActive = true
+        txSequenceLastDecode = Date()
+        status = .synchronizing
+        scheduleNextTxTransmission()
+    }
+
+    /// "Stop TX" button: halts the sequence and returns to receiving.
+    func haltTxSequence() {
+        guard txSequenceActive else { return }
+        cancelTxSequence()
+        status = listening ? .listening : .idle
+        if !listening { startReceive() }
+    }
+
+    /// Halts the sequence without touching reception (used when RX stops, TX stops,
+    /// or the QSO completes).
+    private func cancelTxSequence() {
+        guard txSequenceActive else { return }
+        txSequenceActive = false
+        txSequenceGeneration += 1
+        player.stop()
+        transmitting = false
+    }
+
+    private func completeTxSequence() {
+        txSequenceActive = false
+        txSequenceGeneration += 1
+        if listening {
+            status = .listening
+        } else {
+            status = .complete("QSO complete with \(dxCallsign)")
+        }
+    }
+
+    private func scheduleNextTxTransmission() {
+        let generation = txSequenceGeneration
+        let now = Date().timeIntervalSince1970
+        var boundary = ceil(now / 15.0) * 15.0
+        let slotIndex = Int((boundary / 15.0).rounded())
+        if (slotIndex % 2 == 0) != ft8TXPeriod.slotIsEven {
+            boundary += 15.0
+        }
+        // FT8 transmissions begin 0.5 s after the start of the period.
+        let delay = max(0, boundary + 0.5 - now)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.fireTxSequenceStep(generation: generation, boundary: boundary)
+        }
+    }
+
+    private func fireTxSequenceStep(generation: Int, boundary: Double) {
+        guard generation == txSequenceGeneration, txSequenceActive else { return }
+        guard Date().timeIntervalSince(txSequenceLastDecode) <= txWatchdogSeconds else {
+            cancelTxSequence()
+            errorMessage = "Transmitting halted: no decodes for \(Int(txWatchdogSeconds / 60)) minutes."
+            status = .error("TX watchdog")
+            if !listening { startReceive() }
+            return
+        }
+        txMessageNumber = txSequenceStep
+        let message = ft8TXMessage
+        let frequency = ft8TXFrequency
+        let rightToneHz: Double? = pttToneEnabled ? pttToneFrequency : nil
+        if listening { pauseReceiveForTransmission() }
+        transmitting = true
+        status = .receiving(mode: "Transmitting FT8", line: 0, totalLines: 0)
+        recordOwnTransmission(message, at: Date(timeIntervalSince1970: boundary))
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let samples = (try? FT8Encoder.encode(message: message, sampleRate: 12_000,
+                                                  amplitude: 0.35, frequency: frequency)) ?? []
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.txSequenceActive, self.txSequenceGeneration == generation else { return }
+                guard !samples.isEmpty else {
+                    self.cancelTxSequence()
+                    self.errorMessage = "Could not encode the FT8 message."
+                    self.status = .error("FT8 encode failed")
+                    if !self.listening { self.startReceive() }
+                    return
+                }
+                self.player.play(left: samples, rightToneHz: rightToneHz, sampleRate: 12_000,
+                                 completion: { [weak self] in
+                                     DispatchQueue.main.async {
+                                         self?.txSequenceTransmissionDidFinish(generation: generation)
+                                     }
+                                 },
+                                 failure: { [weak self] error in
+                                     DispatchQueue.main.async {
+                                         guard let self else { return }
+                                         self.cancelTxSequence()
+                                         self.errorMessage = error.localizedDescription
+                                         self.status = .error(error.localizedDescription)
+                                         if !self.listening { self.startReceive() }
+                                     }
+                                 })
+            }
+        }
+    }
+
+    /// After a transmitted message: resume reception just before the DX station's
+    /// next slot so the reply decodes, and arm the following transmission.
+    private func txSequenceTransmissionDidFinish(generation: Int) {
+        guard generation == txSequenceGeneration else { return }
+        transmitting = false
+        // The DX station transmits in the parity opposite to ours.
+        let stationEven = !ft8TXPeriod.slotIsEven
+        let now = Date().timeIntervalSince1970
+        var rx = ceil(now / 15.0) * 15.0
+        let rxIndex = Int((rx / 15.0).rounded())
+        if (rxIndex % 2 == 0) != stationEven {
+            rx += 15.0
+        }
+        let resumeDelay = max(0, rx - 1.8 - now)
+        DispatchQueue.main.asyncAfter(deadline: .now() + resumeDelay) { [weak self] in
+            guard let self, self.txSequenceGeneration == generation else { return }
+            if !self.listening { self.startReceive() }
+        }
+        // Our 73 (Tx5) completes the exchange: stop transmitting. The RX resume above
+        // is kept alive so their sign-off still decodes.
+        if txSequenceStep == 5 {
+            txSequenceActive = false
+            status = .complete("QSO complete with \(dxCallsign)")
+            return
+        }
+        guard txSequenceActive else { return }
+        let tx = rx + 15.0 + 0.5
+        let txDelay = max(0, tx - now)
+        DispatchQueue.main.asyncAfter(deadline: .now() + txDelay) { [weak self] in
+            guard let self else { return }
+            self.fireTxSequenceStep(generation: generation, boundary: tx)
+        }
+    }
+
+    /// Our own transmissions join the decoded pane, in red, like WSJT-X's band
+    /// activity display.
+    private func recordOwnTransmission(_ text: String, at slotDate: Date) {
+        decodedMessages.append(DecodedText(mode: .ft8, receivedAt: slotDate, text: text, sentByMe: true))
     }
 
     static func extractDXCallsign(from text: String, myCall: String) -> String? {
@@ -322,11 +553,19 @@ final class RadioModemViewModel: ObservableObject {
     }
 
     func stopReceive() {
+        cancelTxSequence()
+        pauseReceiveForTransmission()
+        status = .idle
+    }
+
+    /// Stops the capture and pipeline without touching the auto-sequence state, so
+    /// the alternating TX/RX cycle can pause reception for a transmission and
+    /// resume it for the following receive period.
+    private func pauseReceiveForTransmission() {
         capture.stop()
         apply(receivePipeline.reset())
         listening = false
         inputLevelDBFS = -120
-        status = .idle
     }
 
     func clearReceive() {
@@ -452,6 +691,7 @@ final class RadioModemViewModel: ObservableObject {
     }
 
     func stopTransmit() {
+        cancelTxSequence()
         player.stop()
         transmitting = false
         status = listening ? .listening : .idle
@@ -484,6 +724,11 @@ final class RadioModemViewModel: ObservableObject {
             case .decodedText(let message):
                 decodedMessages.append(message)
                 history.add(.text(message))
+                if txSequenceActive, message.mode == .ft8 {
+                    // WSJT-X's watchdog: activity keeps the auto-sequence alive.
+                    txSequenceLastDecode = Date()
+                    ft8ProcessMessage(message, tapped: false)
+                }
             }
         }
     }
@@ -689,6 +934,14 @@ private struct ReceiveTab: View {
                     }
                     .pickerStyle(.menu)
                     Spacer()
+                    if model.txSequenceActive {
+                        Button {
+                            model.haltTxSequence()
+                        } label: {
+                            RadioButtonLabel(text: "Stop TX", isActive: model.transmitting, color: .red)
+                        }
+                        .buttonStyle(.plain)
+                    }
                     Button {
                         model.listening ? model.stopReceive() : model.startReceive()
                     } label: {
@@ -762,12 +1015,20 @@ private struct ReceiveTab: View {
                                     .font(.caption).foregroundStyle(.gray).monospacedDigit()
                                     .frame(minWidth: 44, alignment: .trailing)
                             }
-                            Text(Self.highlighted(message.text, myCall: model.callsign))
-                                .font(.system(.body, design: .monospaced))
+                            if message.sentByMe {
+                                Text(message.text)
+                                    .font(.system(.body, design: .monospaced))
+                                    .foregroundStyle(.red)
+                            } else {
+                                Text(Self.highlighted(message.text, myCall: model.callsign))
+                                    .font(.system(.body, design: .monospaced))
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
-                        .onTapGesture { onSelectMessage(message) }
+                        .onTapGesture {
+                            if !message.sentByMe { onSelectMessage(message) }
+                        }
                     }
                 }
                 .padding(10)
@@ -876,12 +1137,11 @@ private struct ReceiveTab: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("1. Set the iPhone's headphone volume to about half.")
-                    Text("2. With no signal on the radio, tune the radio's AF volume until the level meter reads around −45 dBFS.")
+                    Text("1. With no signal on the radio, tune the radio's AF volume until the level meter reads around −45 dBFS.")
                         .padding(.bottom, -4)
                     Text("Anywhere from −60 to −35 dBFS works. A lower floor is fine as long as signals still stand clearly above it.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("3. Strong signals should peak below −6 dBFS. If the meter turns red, turn the radio's volume down — clipping distorts the tones and blocks decoding.")
+                    Text("2. Strong signals should peak below −6 dBFS. If the meter turns red, turn the radio's volume down — clipping distorts the tones and blocks decoding.")
                     Divider()
                     Text("Transmit: with an audio interface cable, the PTT tone follows the iPhone's output volume. If the radio does not key, raise that volume until it keys reliably.")
                         .font(.callout).foregroundStyle(.secondary)
@@ -992,7 +1252,7 @@ private struct TransmitTab: View {
                         Text(model.ft8TXMessage)
                             .font(.system(.footnote, design: .monospaced))
                             .foregroundStyle(.secondary)
-                        Text("Tap a decoded message to fill the DX call and report.")
+                        Text("Tap a decoded message to reply: the app alternates transmit/receive in the matching slots, stays on the RX pane, and follows the standard exchange until the QSO completes.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Section("FT8 transmit") {

@@ -85,15 +85,30 @@ struct DecodedText: Identifiable, Codable, Equatable, Sendable {
     let text: String
     var frequencyHz: Int?
     var snr: Int?
+    var sentByMe: Bool
 
     init(id: UUID = UUID(), mode: RadioModeID, receivedAt: Date = .now, text: String,
-         frequencyHz: Int? = nil, snr: Int? = nil) {
+         frequencyHz: Int? = nil, snr: Int? = nil, sentByMe: Bool = false) {
         self.id = id
         self.mode = mode
         self.receivedAt = receivedAt
         self.text = text
         self.frequencyHz = frequencyHz
         self.snr = snr
+        self.sentByMe = sentByMe
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, mode, receivedAt, text, frequencyHz, snr, sentByMe }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        mode = try container.decode(RadioModeID.self, forKey: .mode)
+        receivedAt = try container.decode(Date.self, forKey: .receivedAt)
+        text = try container.decode(String.self, forKey: .text)
+        frequencyHz = try container.decodeIfPresent(Int.self, forKey: .frequencyHz)
+        snr = try container.decodeIfPresent(Int.self, forKey: .snr)
+        sentByMe = try container.decodeIfPresent(Bool.self, forKey: .sentByMe) ?? false
     }
 }
 
@@ -219,4 +234,20 @@ enum FT8TransmitPeriod: String, CaseIterable, Identifiable {
     }
 
     var slotIsEven: Bool { self == .even }
+}
+
+/// FT8 QSO progress through the standard message exchange, ordered like WSJT-X's
+/// m_QSOProgress (mainwindow.cpp) so the reply state machine's before/after
+/// comparisons match the reference.
+enum FT8QSOProgress: Int, Comparable {
+    case calling
+    case replying
+    case rogerReport
+    case report
+    case rogers
+    case signoff
+
+    static func < (lhs: FT8QSOProgress, rhs: FT8QSOProgress) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
 }
