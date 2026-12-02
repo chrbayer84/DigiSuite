@@ -24,6 +24,8 @@ final class RadioHistoryStore: ObservableObject {
     private let indexURL: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private let persistQueue = DispatchQueue(label: "radio.history.persist", qos: .utility)
+    private var persistScheduled = false
 
     init(fileManager: FileManager = .default) {
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -55,38 +57,57 @@ final class RadioHistoryStore: ObservableObject {
         if case .picture(let picture) = item {
             try? picture.rgba.write(to: pictureURL(for: picture), options: .atomic)
         }
-        persist()
+        schedulePersist()
     }
 
     func delete(_ item: RadioHistoryItem) {
         items.removeAll { $0.id == item.id }
         if case .picture(let picture) = item { try? FileManager.default.removeItem(at: pictureURL(for: picture)) }
-        persist()
+        schedulePersist()
     }
 
     func pictureURL(for picture: RadioPicture) -> URL {
         directory.appendingPathComponent("\(picture.id.uuidString).rgba")
     }
 
-    private func persist() {
-        do {
-            let entries = items.map { item -> StoredEntry in
-                switch item {
-                case .picture(let picture):
-                    return StoredEntry(kind: "picture", id: picture.id, mode: picture.mode, date: picture.startedAt,
-                                       width: picture.width, height: picture.height, complete: picture.complete,
-                                       offsetHz: picture.frequencyOffsetHz, imageFile: "\(picture.id.uuidString).rgba",
-                                       message: nil, frequencyHz: nil, snr: nil)
-                case .text(let message):
-                    return StoredEntry(kind: "text", id: message.id, mode: message.mode, date: message.receivedAt,
-                                       width: nil, height: nil, complete: nil, offsetHz: nil, imageFile: nil,
-                                       message: message.text, frequencyHz: message.frequencyHz, snr: message.snr)
-                }
+    /// Decodes arrive in bursts (several per FT8 slot). Re-encoding the whole index
+    /// and writing it to disk on each one, on the main thread, grows with the
+    /// history size and stalled the UI every time a station was decoded. Coalesce
+    /// writes: at most one snapshot every 2 s, encoded and written off the main
+    /// thread.
+    private func schedulePersist() {
+        guard !persistScheduled else { return }
+        persistScheduled = true
+        persistQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            let snapshot: [StoredEntry] = DispatchQueue.main.sync {
+                self.persistScheduled = false
+                return self.items.map(Self.storedEntry(for:))
             }
+            self.write(snapshot)
+        }
+    }
+
+    private func write(_ entries: [StoredEntry]) {
+        do {
             let data = try encoder.encode(entries)
             try data.write(to: indexURL, options: .atomic)
         } catch {
             NSLog("Could not save modem history: %@", error.localizedDescription)
+        }
+    }
+
+    private static func storedEntry(for item: RadioHistoryItem) -> StoredEntry {
+        switch item {
+        case .picture(let picture):
+            return StoredEntry(kind: "picture", id: picture.id, mode: picture.mode, date: picture.startedAt,
+                               width: picture.width, height: picture.height, complete: picture.complete,
+                               offsetHz: picture.frequencyOffsetHz, imageFile: "\(picture.id.uuidString).rgba",
+                               message: nil, frequencyHz: nil, snr: nil)
+        case .text(let message):
+            return StoredEntry(kind: "text", id: message.id, mode: message.mode, date: message.receivedAt,
+                               width: nil, height: nil, complete: nil, offsetHz: nil, imageFile: nil,
+                               message: message.text, frequencyHz: message.frequencyHz, snr: message.snr)
         }
     }
 }

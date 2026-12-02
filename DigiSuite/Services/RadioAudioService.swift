@@ -339,6 +339,7 @@ final class RadioAudioCaptureService {
     private func resumeAfterInterruption() {
         guard running else { return }
         let gap = Date().timeIntervalSince(lastTapDate)
+        let tapsStale = gap > 0.5
         interrupted = false
         do {
             if gap > 0.05 && gap <= 2.0 {
@@ -348,7 +349,14 @@ final class RadioAudioCaptureService {
                 streamStartDate = Date().addingTimeInterval(-Double(totalOutputSamples) / 12_000)
             }
             try AVAudioSession.sharedInstance().setActive(true)
-            if !engine.isRunning { try engine.start() }
+            // A wedged engine reports isRunning while delivering no taps; when the
+            // taps are stale, restart the engine outright so its I/O reconnects.
+            if tapsStale && engine.isRunning {
+                engine.stop()
+            }
+            if !engine.isRunning {
+                try engine.start()
+            }
             #if DEBUG
             if gap > 0.05 {
                 print(String(format: "[DigiSuite] capture resumed after %.1f s gap", gap))

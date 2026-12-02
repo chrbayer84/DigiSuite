@@ -479,17 +479,42 @@ final class RadioModemViewModel: ObservableObject {
     init() {
         let pipeline = receivePipeline
         let decodeQueue = self.decodeQueue
+        // Results from the decode queue are coalesced into at most one pending
+        // main-thread flush: publishing per 10 ms chunk flooded the UI and made
+        // the waterfall choppy, especially during decode bursts.
+        let flushLock = NSLock()
+        var pendingRows: [SpectrumRow] = []
+        var pendingEvents: [ReceiveEvent] = []
+        var flushScheduled = false
         capture.onAudio = { chunk in
-            // Decode on its own serial queue so a heavy FT8 slot search can never
-            // stall the audio drain (which used to overflow and spiral).
             decodeQueue.async {
                 let output = pipeline.process(chunk)
+                flushLock.lock()
+                pendingRows.append(contentsOf: output.spectrumRows)
+                pendingEvents.append(contentsOf: output.events)
+                let shouldScheduleFlush = !flushScheduled
+                flushScheduled = true
+                flushLock.unlock()
+                guard shouldScheduleFlush else { return }
                 DispatchQueue.main.async { [weak self] in
+                    flushLock.lock()
+                    let rows = pendingRows
+                    let events = pendingEvents
+                    pendingRows.removeAll()
+                    pendingEvents.removeAll()
+                    flushScheduled = false
+                    flushLock.unlock()
                     guard let self else { return }
-                    for row in output.spectrumRows {
+                    for row in rows {
                         self.waterfallRows.insert(row.decibels, at: 0)
-                        if self.waterfallRows.count > 180 { self.waterfallRows.removeLast(self.waterfallRows.count - 180) }
                     }
+                    if self.waterfallRows.count > 180 {
+                        self.waterfallRows.removeLast(self.waterfallRows.count - 180)
+                    }
+                    self.apply(events)
+                }
+            }
+        }
                     self.apply(output.events)
                 }
             }

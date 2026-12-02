@@ -218,7 +218,7 @@ final class FT8Decoder: ReceiveModem {
             print("[DigiSuite FT8] candidates: \(desc)")
         }
         #endif
-        let noise = waterfallNoise(startBlock: startBlock, blockCount: blockCount)
+        var noise: Float?
         var results: [(text: String, snr: Int?)] = []
         var seen: Set<String> = []
         for candidate in candidates {
@@ -227,20 +227,26 @@ final class FT8Decoder: ReceiveModem {
             if !text.isEmpty && !seen.contains(text) {
                 seen.insert(text)
                 let tones = FT8Encoder.tonesForPayload(payload)
-                let snr = Int(signalSnr(candidate, tones: tones, noise: noise, startBlock: startBlock, blockCount: blockCount).rounded())
+                if noise == nil { noise = waterfallNoise(startBlock: startBlock, blockCount: blockCount) }
+                let snr = Int(signalSnr(candidate, tones: tones, noise: noise ?? Float(1e-12),
+                                        startBlock: startBlock, blockCount: blockCount).rounded())
                 results.append((text, snr))
             }
         }
         return results
     }
 
-    /// Median cell power (linear) over the slot, as the SNR noise floor.
+    /// Median cell power (linear) over the slot, as the SNR noise floor. Sampled every
+    /// 4th cell: it only scales the reported SNR label, never the decode itself, and
+    /// a full 100k-cell sort per slot was seconds-slow in unoptimized builds.
     private func waterfallNoise(startBlock: Int, blockCount: Int) -> Float {
         var values: [Float] = []
-        values.reserveCapacity(blockCount * numBins)
-        for b in 0..<blockCount {
+        values.reserveCapacity(blockCount * numBins / 4 + 1)
+        for b in stride(from: 0, to: blockCount, by: 4) {
             let base = (startBlock + b - storedStart) * blockStride
-            for bin in 0..<numBins { values.append(waterfall[base + bin]) }
+            for bin in stride(from: 0, to: numBins, by: 4) {
+                values.append(waterfall[base + bin])
+            }
         }
         guard !values.isEmpty else { return Float(pow(10.0, -12.0)) }
         values.sort()
