@@ -186,7 +186,7 @@ so the same failure mode is recognized instantly if it reappears.
     slot when ours and < 2.5 s in (fire at its +0.5 lead-in, else immediately — the
     message still ends before the next slot's signals).
 
-16. **Auto-sequence stopped on RRR instead of sending 73.** The processMessage port
+15. **Auto-sequence stopped on RRR instead of sending 73.** The processMessage port
     completed the QSO whenever a RRR/RR73 arrived while the progress was ROGERS
     (we had already sent RRR), calling `completeTxSequence()` — which bumps the
     generation and cancels the already-scheduled Tx5. WSJT-X's
@@ -196,14 +196,14 @@ so the same failure mode is recognized instantly if it reappears.
     SIGNOFF) -> complete. Tapping the RRR worked only because the tap re-armed from a
     different progress state.
 
-15. **Recurring compile-error classes** (no local compiler, so caught by the user's
+16. **Recurring compile-error classes** (no local compiler, so caught by the user's
     builds): `String` literal ranges need `ClosedRange<Character>` annotation;
     `ToolbarItemPlacement` is `.confirmationAction`; os_log interpolations need
     explicit `self.`; one edit left an orphaned closure tail that closed the class
     early. Mitigation: a brace-balance script is run over every structurally edited
     Swift file before committing.
 
-16. **Post-TX dead input + fictional timeline (the reply-cycle killer).** After a
+17. **Post-TX dead input + fictional timeline (the reply-cycle killer).** After a
     transmission the capture came back *taps flowing but content-dead* (peak
     -57/floor -75 dB, ~18 dB range, no decodes for 90+ s), then the ring cascaded
     with the slot grid crawling on dates ~90 s behind wall time ("slot grid anchored
@@ -225,7 +225,7 @@ so the same failure mode is recognized instantly if it reappears.
     ring's stale backlog as "now" (back-dating the whole stream); it now clears the
     ring and drops the batch so the next tick starts truthfully at the wall clock.
 
-17. **Recurring degraded input in pure RX.** Field result after the churn fix: a
+18. **Recurring degraded input in pure RX.** Field result after the churn fix: a
     manual stop/RX recovers the dead input, but it *degrades again within minutes
     of pure receive* — so the per-TX session churn was a trigger, not the root
     cause. The signature (floor ~10 dB above the session's healthy baseline, no
@@ -247,7 +247,7 @@ so the same failure mode is recognized instantly if it reappears.
     configuration means the input unit itself degraded (and the config-change
     notification missed it).
 
-18. **TX crash: 'player started when in a disconnected state'.** The first hosted-
+19. **TX crash: 'player started when in a disconnected state'.** The first hosted-
     playback design wired the mixer/output into the *running, input-only* capture
     engine at fire time. CoreAudio renegotiated the render graph for the new output
     path: the engine stopped itself (`Engine is not running ... Cannot play yet!`),
@@ -262,6 +262,20 @@ so the same failure mode is recognized instantly if it reappears.
     receiving, standalone `.playback` engine otherwise. The standalone
     `RadioAudioPlayer.stop()` is now a no-op when idle — its teardown deactivates
     the shared session, which would otherwise kill a running capture.
+
+20. **The same TX crash still happened after the full-duplex graph.** Field log: the
+    engine wedged, the watchdog restarted it, and the next `play()` still threw
+    "player started when in a disconnected state" — because
+    `restartForConfigurationChange` and `resumeAfterInterruption` started the engine
+    without re-asserting the transmit graph, so an engine restart could leave the
+    player detached while `isRunning` stayed true. Fixes: (a) every engine (re)start
+    path now calls `reconnectTransmitGraph()` (attach player, player -> mixer, mixer
+    -> output) before `engine.start()`; (b) `playTransmission`/`RadioAudioPlayer`
+    verify the graph via `outputConnectionPoints(for:outputBus:)` and reconnect (or
+    throw `AudioServiceError.playerUnavailable`) instead of ever calling `play()` on a
+    disconnected node, which is an uncatchable ObjC exception; (c) the TX completion
+    closure referenced the file-level `radioAudioEngineQueue` through `self?.`, which
+    does not compile — now referenced directly.
 
 ## Open issues
 

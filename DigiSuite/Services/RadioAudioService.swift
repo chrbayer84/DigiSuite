@@ -197,6 +197,7 @@ final class RadioAudioCaptureService {
             DispatchQueue.main.async { completion() }
             return
         }
+        try ensureTransmitGraph()
         let frameCount = left.count
         let buffer = AVAudioPCMBuffer(pcmFormat: txFormat, frameCapacity: AVAudioFrameCount(frameCount))!
         buffer.frameLength = AVAudioFrameCount(frameCount)
@@ -207,11 +208,43 @@ final class RadioAudioCaptureService {
                 channels[1][index] = rightToneHz == nil ? 0 : Float(sin(toneStep * Double(index)))
             }
         }
+        guard engine.isRunning, transmitGraphConnected else { throw AudioServiceError.playerUnavailable }
         txPlayer.scheduleBuffer(buffer) { [weak self] in
             DispatchQueue.main.async { completion() }
-            self?.radioAudioEngineQueue.async { self?.txPlayer.stop() }
+            radioAudioEngineQueue.async { self?.txPlayer.stop() }
         }
         txPlayer.play()
+    }
+
+    /// The player is wired into the capture engine at start, but an engine restart
+    /// after a configuration change or wedged-input recovery can leave its output
+    /// graph detached. `AVAudioPlayerNode.play()` then raises an uncatchable ObjC
+    /// exception ("player started when in a disconnected state"), so re-assert the
+    /// graph and confirm it is connected before playing.
+    private var transmitGraphConnected: Bool {
+        !engine.outputConnectionPoints(for: txPlayer, outputBus: 0).isEmpty
+            && !engine.outputConnectionPoints(for: engine.mainMixerNode, outputBus: 0).isEmpty
+    }
+
+    private func ensureTransmitGraph() throws {
+        if !engine.attachedNodes.contains(txPlayer) { engine.attach(txPlayer) }
+        if !transmitGraphConnected {
+            if engine.isRunning { engine.stop() }
+            reconnectTransmitGraph()
+            engine.prepare()
+        }
+        if !engine.isRunning { try engine.start() }
+    }
+
+    /// (Re)wire the transmit player into the capture engine. Called before every
+    /// engine start so a configuration-change or wedge-recovery restart cannot leave
+    /// the player detached (the source of the uncatchable `play()` exception).
+    private func reconnectTransmitGraph() {
+        if !engine.attachedNodes.contains(txPlayer) { engine.attach(txPlayer) }
+        engine.disconnectNodeOutput(txPlayer)
+        engine.disconnectNodeOutput(engine.mainMixerNode)
+        engine.connect(txPlayer, to: engine.mainMixerNode, format: txFormat)
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
     }
 
     /// Stops a transmission in flight (Stop TX).
@@ -317,6 +350,7 @@ final class RadioAudioCaptureService {
             return
         }
         do {
+            reconnectTransmitGraph()
             engine.prepare()
             try engine.start()
         } catch {
@@ -516,6 +550,7 @@ final class RadioAudioCaptureService {
                     self.engine.stop()
                 }
                 if !self.engine.isRunning {
+                    self.reconnectTransmitGraph()
                     try self.engine.start()
                 }
                 if gap > 0.05 {
@@ -531,8 +566,12 @@ final class RadioAudioCaptureService {
 
 enum AudioServiceError: LocalizedError {
     case noInput
+    case playerUnavailable
     var errorDescription: String? {
-        switch self { case .noInput: return "No microphone input is available." }
+        switch self {
+        case .noInput: return "No microphone input is available."
+        case .playerUnavailable: return "Audio output is not ready for transmission."
+        }
     }
 }
 
@@ -587,10 +626,13 @@ final class RadioAudioPlayer {
         // CoreAudio logs as "cannot add handler to 0 from 0".
         if !engine.attachedNodes.contains(player) { engine.attach(player) }
         if configuredFormat?.sampleRate != sampleRate {
-            engine.disconnectNodeOutput(player)
             let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
                                        channels: 2, interleaved: false)!
+            if engine.isRunning { engine.stop() }
+            engine.disconnectNodeOutput(player)
+            engine.disconnectNodeOutput(engine.mainMixerNode)
             engine.connect(player, to: engine.mainMixerNode, format: format)
+            engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
             configuredFormat = format
         }
         let format = configuredFormat!
@@ -604,13 +646,35 @@ final class RadioAudioPlayer {
                 channels[1][index] = rightToneHz == nil ? 0 : Float(sin(toneStep * Double(index)))
             }
         }
-        engine.prepare()
-        if !engine.isRunning { try engine.start() }
+        try ensureGraph(format: format)
+        guard engine.isRunning, graphConnected else { throw AudioServiceError.playerUnavailable }
         player.scheduleBuffer(buffer) { [weak self] in
             DispatchQueue.main.async { completion() }
             self?.queue.async { self?.teardown() }
         }
         player.play()
+    }
+
+    /// A session/config change can detach the player's output graph while the engine
+    /// keeps reporting `isRunning`. `play()` then raises an uncatchable ObjC exception
+    /// ("player started when in a disconnected state"), so re-assert and verify the
+    /// graph before playing.
+    private var graphConnected: Bool {
+        !engine.outputConnectionPoints(for: player, outputBus: 0).isEmpty
+            && !engine.outputConnectionPoints(for: engine.mainMixerNode, outputBus: 0).isEmpty
+    }
+
+    private func ensureGraph(format: AVAudioFormat) throws {
+        if !graphConnected {
+            if engine.isRunning { engine.stop() }
+            engine.disconnectNodeOutput(player)
+            engine.disconnectNodeOutput(engine.mainMixerNode)
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+            engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+            configuredFormat = format
+        }
+        engine.prepare()
+        if !engine.isRunning { try engine.start() }
     }
 
     private func teardown() {
