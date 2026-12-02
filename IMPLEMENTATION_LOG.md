@@ -27,7 +27,7 @@ History is local-only; reception is foreground-only; PTT is a right-channel VOX 
 | `DigiSuite/Services/FT8Encoder.swift` | 79-tone generation with configurable carrier (200-2999 Hz). |
 | `DigiSuite/Services/FT8Message.swift` | 77-bit message codec incl. type-4 nonstandard calls; callsign hashes remembered at 22/12/10-bit widths. |
 | `DigiSuite/Services/FT8Constants.swift` | LDPC tables, Costas, Gray map. |
-| `DigiSuite/Services/RadioAudioService.swift` | Capture (route rate -> 12 kHz decimation in the drain, 10 s ring, 1.5 s tap watchdog, auto-resume), `RadioAudioPlayer` (`.playback` session, configure-once engine), interruption handling; os_log category `audio`. |
+| `DigiSuite/Services/RadioAudioService.swift` | Capture (route rate -> 12 kHz decimation in the drain, 10 s ring, 1.5 s tap watchdog, auto-resume), feed suppression for transmissions (engine/session untouched), `RadioAudioPlayer` (hosted playback on the capture engine, configure-once standalone engine); os_log category `audio`. |
 | `DigiSuite/Services/RadioReceivePipeline.swift` | Serial pipeline: mode decoder + shared spectrum analyzer. Fed on the dedicated `radio.receive.decode` queue, never on the drain queue. |
 | `DigiSuite/Services/SpectrumAnalyzer.swift` | Waterfall source: averages 4 hop spectra per display line (~4 lines/s), WSJT-X `m_waterfallAvg` style. |
 | `DigiSuite/Services/Robot36Decoder.swift` | SSTV mode catalog + `SSTVDecoder` (VIS auto-detect, 1 ms frames). |
@@ -54,9 +54,11 @@ Tapping a decoded message (when callsign + >=4-char grid are set; otherwise the
 station-identity sheet appears and arms on Done) stays on the RX pane, sets the
 opposite TX period of the received station's slot, and arms: the reply fires in the
 current slot if we are < 2.5 s into it (at its +0.5 s lead-in, else immediately),
-otherwise the next matching slot. Each transmission: unconditional reception pause,
-own message recorded into the decoded pane in red, reception resumes ~1.8 s before the
-station's next slot. Decodes drive the WSJT-X processMessage decision table
+otherwise the next matching slot. Each transmission gates the decoder feed (the
+capture engine and audio session keep running untouched; the drain drops captured
+audio while keeping the stream clock advancing) and plays through the capture engine
+(hosted playback, zero session changes). Own message recorded into the decoded pane
+in red; the feed re-opens ~1.8 s before the station's next slot. Decodes drive the WSJT-X processMessage decision table
 (grid -> Tx2, report -> Tx3, R+rpt -> Tx4 RRR, RRR/RR73 -> Tx5 73, their 73 ->
 complete). Nonstandard own calls use the genStdMsgs type-4 forms. A 6-minute no-decode
 watchdog (WSJT-X Tx watchdog default) halts it; the red "Stop TX" button appears next
@@ -85,7 +87,9 @@ They are visible in Console.app even in Release builds. Key lines: `slot <epoch>
 blocks= decoded= peak= floor=`, `slot grid anchored/snapped`, `stream anchored /
 re-anchored`, `buffer overflow`, `no audio for N s; restarting capture`, `input wedged,
 restart attempt N`, `capture resumed after N s gap`, `sequence armed/fire/TX done`,
-`sequence TX failed`. Note: expressions inside `Logger` interpolations get
+`sequence TX failed`, `reception resumed after transmission`. During a QSO the
+`input route=` line must NOT reappear (the engine is never restarted mid-cycle; it
+logs only on a fresh receive start). Note: expressions inside `Logger` interpolations get
 closure-capture semantics — instance properties need explicit `self.` there (recurring
 compile-error source).
 
@@ -198,21 +202,42 @@ so the same failure mode is recognized instantly if it reappears.
     early. Mitigation: a brace-balance script is run over every structurally edited
     Swift file before committing.
 
+16. **Post-TX dead input + fictional timeline (the reply-cycle killer).** After a
+    transmission the capture came back *taps flowing but content-dead* (peak
+    -57/floor -75 dB, ~18 dB range, no decodes for 90+ s), then the ring cascaded
+    with the slot grid crawling on dates ~90 s behind wall time ("slot grid anchored
+    next=2800 first=2795" while the clock read ~2890). Two independent root causes:
+    (a) **Per-cycle session churn**: every TX tore down and rebuilt the whole capture
+    (engine stop, session deactivate, `.playback` round-trip, restart) — the iOS
+    session/input unit comes back degraded from that rapid churn, and only a manual
+    stop/RX (slow deactivate + reactivate) recovered it. Fixed by never touching the
+    session during the cycle: the sequence's "pause" now only *suppresses the decoder
+    feed* (the drain resamples and drops captured audio, advancing the stream clock),
+    and the transmission plays *hosted* on the capture engine (player node moved
+    between engines with attach/detach; zero session or category changes). (b)
+    **Epoch-based block dating**: the decoder dated each block as
+    `streamStartEpoch + localCount x 0.16 s`, so after any reset or jump-clear the
+    count restarted at zero and the timeline *rewound to the epoch* (a mid-TX reset
+    anchored "2723" 47 s in the past; after each loss-re-anchor the grid crawled
+    "first=2795" forever). Fixed by dating each block from the chunk that carried
+    its samples (`rawBufferStartDate`). The >1 s loss path also used to relabel the
+    ring's stale backlog as "now" (back-dating the whole stream); it now clears the
+    ring and drops the batch so the next tick starts truthfully at the wall clock.
+
 ## Open issues
 
-- **Field verification pending** for the latest audio-path round (1.5 s wedged-input
-  detection, off-queue engine restarts, restart-attempt cap): needs a live long-RX
-  session plus a full reply cycle while watching the `audio`/`ft8`/`sequence` logs.
-  Watch for `input wedged, restart attempt N` — if attempts persist, the input route
-  itself is failing.
-- **Root cause of the post-TX wedged input** (iOS session churn around audio
-  interfaces) is mitigated by detection + engine restart, not prevented. If it
-  persists, investigate avoiding the `.playback`/`.playAndRecord` round-trip entirely
-  (e.g. transmitting through the capture session's engine).
-- **Unexplained rapid capture restarts**: one earlier field log showed four
-  back-to-back `input route=` lines with no slots between; the wedged-input
-  mechanism explains it in hindsight, but it was never reproduced with the new
-  instrumentation.
+- **Field verification pending** for the session-churn fix round (feed suppression +
+  hosted playback, truthful block dating, honest >1 s re-anchor): needs a live
+  multi-slot reply cycle plus a long RX soak. With suppression, the `audio` category
+  should show NO `input route=` lines at all during a QSO (the engine never
+  restarts), and `ft8` slots should stay wall-clock aligned through and after every
+  transmission (slot numbers matching UTC, floor around -85 dB after TX as before).
+- **Residual unexplained starvation**: in the incident log the drain tick ran ~285 ms
+  apart for ~60 s (losses growing ~200 ms per tick) with no code-level owner on the
+  drain queue. The churn fix removes the observed trigger (the degraded input), and
+  the honest re-anchor makes any recurrence self-healing, but the ~10 s initial
+  blockage was never explained. If it recurs, profile with Instruments Time Profiler
+  in Release and check the `audio` category for the tick cadence.
 - **"React to all messages / pre-fill TX values" (user request) is only partially
   implemented.** Tapping any decoded message works (CQ and non-CQ, via the
   processMessage table), and tapping without a configured station identity opens the
@@ -228,8 +253,8 @@ so the same failure mode is recognized instantly if it reappears.
   (LazyVStack mitigates rendering; the JSON index grows forever). Consider caps if
   long monitoring sessions become the norm.
 - **Testing gap**: no automated test exercises the reply sequence scheduling (slot
-  boundary math, silence bridging, re-anchor paths) — all of that is field-verified
-  only.
+  boundary math, feed suppression/resume, re-anchor paths) — all of that is
+  field-verified only.
 
 ## Attribution
 

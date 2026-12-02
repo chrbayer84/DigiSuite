@@ -168,6 +168,10 @@ final class RadioModemViewModel: ObservableObject {
     private var txSequenceGeneration = 0
     private var txSequenceLastDecode = Date()
     private let txWatchdogSeconds: TimeInterval = 6 * 60
+    /// Whether the capture engine was running when the current transmission paused
+    /// the decoder feed, so the resume re-opens the feed instead of doing a full
+    /// (and session-churning) receive start.
+    private var captureWasRunningBeforeTransmission = false
 
     var ft8TXMessage: String { ft8Message(for: txMessageNumber) }
 
@@ -371,7 +375,7 @@ final class RadioModemViewModel: ObservableObject {
         guard txSequenceActive else { return }
         cancelTxSequence()
         status = listening ? .listening : .idle
-        if !listening { startReceive() }
+        if !listening { resumeAfterTransmission() }
     }
 
     /// Halts the sequence without touching reception (used when RX stops, TX stops,
@@ -426,7 +430,7 @@ final class RadioModemViewModel: ObservableObject {
             cancelTxSequence()
             errorMessage = "Transmitting halted: no decodes for \(Int(txWatchdogSeconds / 60)) minutes."
             status = .error("TX watchdog")
-            if !listening { startReceive() }
+            if !listening { resumeAfterTransmission() }
             return
         }
         txMessageNumber = txSequenceStep
@@ -434,8 +438,10 @@ final class RadioModemViewModel: ObservableObject {
         let frequency = ft8TXFrequency
         let rightToneHz: Double? = pttToneEnabled ? pttToneFrequency : nil
         sequenceLog.info("sequence fire step=\(self.txSequenceStep) slot=\(Int(boundary))")
-        // Always pause reception for the transmission: a capture left running through
-        // the player's session change comes back wedged (no taps) and eats the cycle.
+        // Always gate the decoder feed for the transmission: a capture left feeding
+        // through the player's session change comes back wedged (no taps) and eats
+        // the cycle. The capture engine itself keeps running so the session is never
+        // reconfigured, and the transmission plays through it.
         pauseReceiveForTransmission()
         transmitting = true
         status = .receiving(mode: "Transmitting FT8", line: 0, totalLines: 0)
@@ -450,10 +456,11 @@ final class RadioModemViewModel: ObservableObject {
                     self.errorMessage = "Could not encode the FT8 message."
                     self.status = .error("FT8 encode failed")
                     sequenceLog.warning("sequence encode failed")
-                    if !self.listening { self.startReceive() }
+                    if !self.listening { self.resumeAfterTransmission() }
                     return
                 }
                 self.player.play(left: samples, rightToneHz: rightToneHz, sampleRate: 12_000,
+                                 hostEngine: self.capture.isRunning ? self.capture.audioEngine : nil,
                                  completion: { [weak self] in
                                      DispatchQueue.main.async {
                                          self?.txSequenceTransmissionDidFinish(generation: generation)
@@ -466,7 +473,7 @@ final class RadioModemViewModel: ObservableObject {
                                          self.errorMessage = error.localizedDescription
                                          self.status = .error(error.localizedDescription)
                                          sequenceLog.warning("sequence TX failed: \(error.localizedDescription, privacy: .public)")
-                                         if !self.listening { self.startReceive() }
+                                         if !self.listening { self.resumeAfterTransmission() }
                                      }
                                  })
             }
@@ -490,7 +497,7 @@ final class RadioModemViewModel: ObservableObject {
         sequenceLog.info("sequence TX done; resume at rx=\(Int(rx))")
         DispatchQueue.main.asyncAfter(deadline: .now() + resumeDelay) { [weak self] in
             guard let self, self.txSequenceGeneration == generation else { return }
-            if !self.listening { self.startReceive() }
+            if !self.listening { self.resumeAfterTransmission() }
         }
         // Our 73 (Tx5) completes the exchange: stop transmitting. The RX resume above
         // is kept alive so their sign-off still decodes.
@@ -647,6 +654,9 @@ final class RadioModemViewModel: ObservableObject {
                 self.receivePipeline.setMode(self.selectedMode)
                 self.apply(self.receivePipeline.reset())
                 self.activePictureID = nil
+                // A receive start always opens the feed (e.g. RX tapped while a
+                // transmission holds the capture suppressed).
+                self.capture.setSuppressed(false)
                 self.capture.start { [weak self] result in
                     DispatchQueue.main.async {
                         guard let self else { return }
@@ -669,19 +679,46 @@ final class RadioModemViewModel: ObservableObject {
 
     func stopReceive() {
         cancelTxSequence()
-        pauseReceiveForTransmission()
-        status = .idle
-    }
-
-    /// Stops the capture and pipeline without touching the auto-sequence state, so
-    /// the alternating TX/RX cycle can pause reception for a transmission and
-    /// resume it for the following receive period. The waterfall keeps its rows and
-    /// simply stops advancing while we transmit, so the history stays visible.
-    private func pauseReceiveForTransmission() {
+        captureWasRunningBeforeTransmission = false
+        capture.setSuppressed(false)
         capture.stop()
         apply(receivePipeline.reset())
         listening = false
         inputLevelDBFS = -120
+        status = .idle
+    }
+
+    /// Pauses the decoder feed for a transmission WITHOUT stopping the capture or
+    /// touching the audio session: the engine, tap, and drain keep running (their
+    /// output is dropped on the floor), so the session never reconfigures across the
+    /// TX/RX cycle. That per-cycle reconfiguration is what left the input degraded on
+    /// device — taps flowing, radio audio gone until reception was restarted by hand.
+    /// The waterfall keeps its rows and simply stops advancing while we transmit.
+    private func pauseReceiveForTransmission() {
+        captureWasRunningBeforeTransmission = capture.isRunning
+        if capture.isRunning {
+            capture.setSuppressed(true)
+        }
+        apply(receivePipeline.reset())
+        listening = false
+        inputLevelDBFS = -120
+    }
+
+    /// Resumes reception after a transmission. The capture engine was left running
+    /// (only its feed was suppressed), so this just re-opens the feed and re-anchors
+    /// the decoder; a transmission that started from idle (no capture) falls back to
+    /// a full receive start.
+    private func resumeAfterTransmission() {
+        if captureWasRunningBeforeTransmission {
+            capture.setSuppressed(false)
+            apply(receivePipeline.reset())
+            listening = true
+            status = .listening
+            sequenceLog.info("reception resumed after transmission")
+        } else {
+            startReceive()
+        }
+        captureWasRunningBeforeTransmission = false
     }
 
     func clearReceive() {
@@ -810,6 +847,12 @@ final class RadioModemViewModel: ObservableObject {
         cancelTxSequence()
         player.stop()
         transmitting = false
+        // A sequence transmission suppressed the feed instead of stopping the capture;
+        // re-open it so reception continues without a manual restart.
+        if !listening, captureWasRunningBeforeTransmission {
+            resumeAfterTransmission()
+            return
+        }
         status = listening ? .listening : .idle
     }
 

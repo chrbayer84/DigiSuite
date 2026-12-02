@@ -40,6 +40,11 @@ final class FT8Decoder: ReceiveModem {
     private var blockDates: [Double] = []   // wall-clock start of each stored block
     private var storedStart = 0             // global block index of waterfall[0]
     private var streamStartDate: Date?
+    // Wall-clock date of rawBuffer's first sample. Blocks are dated from the chunk
+    // that carried them, never from "stream epoch + local count": after a reset or a
+    // jump-clear the local count restarts at zero, and dating from the epoch rewinds
+    // the timeline by minutes while real audio keeps arriving.
+    private var rawBufferStartDate: Double?
 
     private var hashes: [UInt32: String] = [:]
     // The slot grid, GridTracker-collector style (mmdFtx.js): anchored once when
@@ -64,6 +69,7 @@ final class FT8Decoder: ReceiveModem {
         blockDates.removeAll(keepingCapacity: true)
         storedStart = 0
         streamStartDate = nil
+        rawBufferStartDate = nil
         hashes.removeAll(keepingCapacity: true)
         haveSlotGrid = false
         return []
@@ -85,6 +91,7 @@ final class FT8Decoder: ReceiveModem {
             storedStart = 0
             haveSlotGrid = false
             streamStartDate = anchor
+            rawBufferStartDate = nil
         } else if streamStartDate == nil {
             streamStartDate = anchor
             ft8Log.debug("stream anchored at \(Int(anchor.timeIntervalSince1970))")
@@ -92,13 +99,21 @@ final class FT8Decoder: ReceiveModem {
 
         let resampled = resampler.process(chunk.samples, sampleRate: inputRate)
         guard !resampled.isEmpty else { return [] }
+        // The date of the samples entering rawBuffer: the first sample of this chunk
+        // when the buffer is empty (a partial block keeps its original date; the new
+        // samples continue from its tail).
+        if rawBuffer.isEmpty {
+            rawBufferStartDate = chunk.startDate.timeIntervalSince1970
+        }
         rawBuffer.append(contentsOf: resampled)
 
         var events: [ReceiveEvent] = []
         while rawBuffer.count >= blockSize {
             let block = Array(rawBuffer.prefix(blockSize))
             rawBuffer.removeFirst(blockSize)
-            processBlock(block)
+            let blockStart = rawBufferStartDate ?? 0
+            rawBufferStartDate = blockStart + Double(blockSize) / rate
+            processBlock(block, startDate: blockStart)
             events += decodeReadySlots()
         }
         return events
@@ -106,8 +121,7 @@ final class FT8Decoder: ReceiveModem {
 
     // MARK: - Waterfall
 
-    private func processBlock(_ block: [Float]) {
-        let blockGlobal = storedStart + blockDates.count
+    private func processBlock(_ block: [Float], startDate: Double) {
         for timeSub in 0..<timeOSR {
             for i in 0..<(fftSize - subblockSize) { lastFrame[i] = lastFrame[i + subblockSize] }
             let srcBase = timeSub * subblockSize
@@ -134,8 +148,7 @@ final class FT8Decoder: ReceiveModem {
                 }
             }
         }
-        let start = (streamStartDate ?? .now).addingTimeInterval(Double(blockGlobal) * Double(blockSize) / rate)
-        blockDates.append(start.timeIntervalSince1970)
+        blockDates.append(startDate)
     }
 
     private func magnitude(block: Int, timeSub: Int, freqSub: Int, bin: Int) -> Float {

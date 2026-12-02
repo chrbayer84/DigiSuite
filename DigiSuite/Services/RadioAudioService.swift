@@ -145,8 +145,25 @@ final class RadioAudioCaptureService {
     private var observers: [NSObjectProtocol] = []
     private var levelPeak: Float = 0
     private var lastLevelAt = Date.distantPast
+    // Decoder-feed gate, processingQueue-confined. Reception "pauses" for a
+    // transmission by suppressing the feed instead of stopping the engine: the
+    // audio session is never reconfigured across the TX/RX cycle.
+    private var suppressed = false
     var onAudio: ((AudioChunk) -> Void)?
     var onError: ((String) -> Void)?
+    /// True while the capture engine is delivering taps, including while the
+    /// decoder feed is suppressed for a transmission.
+    var isRunning: Bool { running }
+    /// The capture engine, so a transmission can play through it (hosted playback)
+    /// without any audio-session change.
+    var audioEngine: AVAudioEngine { engine }
+
+    /// Gates the decoder feed. While suppressed, captured audio is resampled and
+    /// dropped so the stream clock keeps advancing truthfully; the resumed feed
+    /// continues at the correct date with no jump to heal.
+    func setSuppressed(_ value: Bool) {
+        processingQueue.async { self.suppressed = value }
+    }
     /// Peak input level (0...1, ~10 Hz) so the UI can show whether audio is arriving.
     var onLevel: ((Float) -> Void)?
 
@@ -235,6 +252,13 @@ final class RadioAudioCaptureService {
             guard let self, self.running else { return }
             self.checkEngineWatchdog()
             let drained = self.ring.drain(maximum: 4096)
+            if self.suppressed {
+                // Reception is paused for a transmission: keep the stream clock
+                // advancing (the resampler keeps its phase) but emit nothing.
+                let dropped = self.resampler.process(drained.samples, sampleRate: self.inputRate)
+                self.totalOutputSamples += Int64(dropped.count)
+                return
+            }
             guard !drained.samples.isEmpty || drained.lost > 0 else { return }
             var input = drained.samples
             if drained.lost > 0 {
@@ -248,8 +272,13 @@ final class RadioAudioCaptureService {
                     // A stall this long cannot be bridged by feeding the lost span through
                     // the pipeline as silence: that just multiplies the backlog. Drop it and
                     // re-anchor; the FT8 decoder detects the jump and clears its history.
+                    // The ring's surviving content predates the loss — relabeling it "now"
+                    // would back-date the whole stream — so drop that too and let the next
+                    // tick start fresh at the new epoch.
                     streamStartDate = Date().addingTimeInterval(-Double(totalOutputSamples) / 12_000)
+                    ring.clear()
                     radioAudioLog.warning("buffer overflow: ~\(Int(lostSeconds * 1000)) ms of audio lost, stream re-anchored")
+                    return
                 }
             }
             var peak: Float = 0
@@ -392,19 +421,30 @@ enum AudioServiceError: LocalizedError {
 
 final class RadioAudioPlayer {
     private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private var player = AVAudioPlayerNode()
     private let queue = radioAudioEngineQueue
     private var configuredFormat: AVAudioFormat?
+    // The player node can be attached to only one engine at a time: the capture
+    // engine while receiving, our own otherwise.
+    private var attachedEngine: AVAudioEngine?
+    private var hosted = false
 
     /// Plays mono payload audio on the left stereo channel. When `rightToneHz` is
     /// non-nil, a sine tone at that frequency is generated on the right channel as a
     /// PTT indicator for VOX cables (e.g. the DigiRig smartphone VOX cable).
+    ///
+    /// When `hostEngine` is given and running, the transmission plays through that
+    /// engine with no audio-session change at all: reconfiguring the session around
+    /// every transmission is what left the input degraded on device (taps flowing,
+    /// radio audio gone until reception was restarted by hand).
     func play(left: [Float], rightToneHz: Double?, sampleRate: Double,
+              hostEngine: AVAudioEngine? = nil,
               completion: @escaping () -> Void, failure: @escaping (Error) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
             do {
-                try self.start(left: left, rightToneHz: rightToneHz, sampleRate: sampleRate, completion: completion)
+                try self.start(left: left, rightToneHz: rightToneHz, sampleRate: sampleRate,
+                               hostEngine: hostEngine, completion: completion)
             } catch {
                 DispatchQueue.main.async { failure(error) }
             }
@@ -418,11 +458,19 @@ final class RadioAudioPlayer {
     }
 
     private func start(left: [Float], rightToneHz: Double?, sampleRate: Double,
-                       completion: @escaping () -> Void) throws {
+                       hostEngine: AVAudioEngine?, completion: @escaping () -> Void) throws {
         guard !left.isEmpty else {
             DispatchQueue.main.async { completion() }
             return
         }
+        if let hostEngine, hostEngine.isRunning {
+            hosted = true
+            attachPlayer(to: hostEngine)
+            try schedule(left: left, rightToneHz: rightToneHz, sampleRate: sampleRate,
+                         engine: hostEngine, completion: completion)
+            return
+        }
+        hosted = false
         // No Bluetooth options are valid with the .playback category: both
         // .allowBluetoothHFP and .allowBluetoothA2DP make setCategory fail with
         // OSStatus -50 (paramErr) on a device. Deactivate first so the category
@@ -431,16 +479,39 @@ final class RadioAudioPlayer {
         try session.setActive(false)
         try session.setCategory(.playback, mode: .default)
         try session.setActive(true)
-        // Attach and connect the player node once; reconnecting (or resetting the
-        // engine) on every transmission drops the audio unit's I/O handlers, which
-        // CoreAudio logs as "cannot add handler to 0 from 0".
+        attachPlayer(to: engine)
+        engine.prepare()
+        if !engine.isRunning { try engine.start() }
+        try schedule(left: left, rightToneHz: rightToneHz, sampleRate: sampleRate,
+                     engine: engine, completion: completion)
+    }
+
+    /// Moves the player node to `host`, recreating it on a switch: a detached node's
+    /// reuse across engines is fragile, and the node is cheap to rebuild.
+    private func attachPlayer(to host: AVAudioEngine) {
+        guard attachedEngine !== host else { return }
+        if let current = attachedEngine {
+            current.detach(player)
+        }
+        player = AVAudioPlayerNode()
+        host.attach(player)
+        // The host may have started with only an input tap (the capture engine):
+        // make sure its mixer actually reaches the output before the first play.
+        host.connect(host.mainMixerNode, to: host.outputNode, format: nil)
+        attachedEngine = host
+        configuredFormat = nil
+    }
+
+    private func schedule(left: [Float], rightToneHz: Double?, sampleRate: Double,
+                          engine host: AVAudioEngine, completion: @escaping () -> Void) throws {
+        // Attach and connect the player node once per engine/format; reconnecting (or
+        // resetting the engine) on every transmission drops the audio unit's I/O
+        // handlers, which CoreAudio logs as "cannot add handler to 0 from 0".
         if configuredFormat?.sampleRate != sampleRate {
-            engine.stop()
-            if configuredFormat != nil { engine.disconnectNodeOutput(player) }
-            if !engine.attachedNodes.contains(player) { engine.attach(player) }
+            host.disconnectNodeOutput(player)
             let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
                                        channels: 2, interleaved: false)!
-            engine.connect(player, to: engine.mainMixerNode, format: format)
+            host.connect(player, to: host.mainMixerNode, format: format)
             configuredFormat = format
         }
         let format = configuredFormat!
@@ -454,8 +525,6 @@ final class RadioAudioPlayer {
                 channels[1][index] = rightToneHz == nil ? 0 : Float(sin(toneStep * Double(index)))
             }
         }
-        engine.prepare()
-        if !engine.isRunning { try engine.start() }
         player.scheduleBuffer(buffer) { [weak self] in
             DispatchQueue.main.async { completion() }
             self?.queue.async { self?.teardown() }
@@ -465,6 +534,10 @@ final class RadioAudioPlayer {
 
     private func teardown() {
         player.stop()
+        if hosted {
+            // The host (capture) engine keeps running; the session stays as-is.
+            return
+        }
         engine.stop()
         // Release the session so the next category change (receive or transmit) never
         // runs while it is still active, which would fail with OSStatus -50.
