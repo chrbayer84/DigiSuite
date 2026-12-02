@@ -354,7 +354,7 @@ final class RadioModemViewModel: ObservableObject {
         txSequenceActive = true
         txSequenceLastDecode = Date()
         status = .synchronizing
-        sequenceLog.info("sequence armed period=\(ft8TXPeriod.rawValue, privacy: .public) step=\(txSequenceStep)")
+        sequenceLog.info("sequence armed period=\(self.ft8TXPeriod.rawValue, privacy: .public) step=\(self.txSequenceStep)")
         scheduleNextTxTransmission()
     }
 
@@ -425,7 +425,7 @@ final class RadioModemViewModel: ObservableObject {
         let message = ft8TXMessage
         let frequency = ft8TXFrequency
         let rightToneHz: Double? = pttToneEnabled ? pttToneFrequency : nil
-        sequenceLog.info("sequence fire step=\(txSequenceStep) slot=\(Int(boundary))")
+        sequenceLog.info("sequence fire step=\(self.txSequenceStep) slot=\(Int(boundary))")
         // Always pause reception for the transmission: a capture left running through
         // the player's session change comes back wedged (no taps) and eats the cycle.
         pauseReceiveForTransmission()
