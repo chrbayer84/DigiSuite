@@ -172,6 +172,9 @@ final class RadioModemViewModel: ObservableObject {
     /// the decoder feed, so the resume re-opens the feed instead of doing a full
     /// (and session-churning) receive start.
     private var captureWasRunningBeforeTransmission = false
+    /// Automatic restarts after the degraded-input watchdog fired; capped and reset
+    /// by the first decode that proves the input recovered.
+    private var degradedInputRestarts = 0
 
     var ft8TXMessage: String { ft8Message(for: txMessageNumber) }
 
@@ -680,6 +683,7 @@ final class RadioModemViewModel: ObservableObject {
     func stopReceive() {
         cancelTxSequence()
         captureWasRunningBeforeTransmission = false
+        degradedInputRestarts = 0
         capture.setSuppressed(false)
         capture.stop()
         apply(receivePipeline.reset())
@@ -719,6 +723,27 @@ final class RadioModemViewModel: ObservableObject {
             startReceive()
         }
         captureWasRunningBeforeTransmission = false
+    }
+
+    /// The capture content shows the degraded-input signature (elevated floor, no
+    /// signals, taps flowing) — the failure mode that recovers only on a full session
+    /// teardown and restart, exactly like tapping Stop and RX by hand. Capped so a
+    /// misdetection cannot restart-loop the capture; the counter resets as soon as a
+    /// real decode proves the input recovered.
+    private func restartCaptureForDegradedInput() {
+        guard listening, !transmitting else { return }
+        degradedInputRestarts += 1
+        guard degradedInputRestarts <= 3 else {
+            sequenceLog.error("input still degraded after \(self.degradedInputRestarts - 1) restarts; giving up")
+            return
+        }
+        capture.logSessionState("input degraded")
+        sequenceLog.error("restarting capture after degraded input (attempt \(self.degradedInputRestarts))")
+        capture.stop()
+        apply(receivePipeline.reset())
+        listening = false
+        inputLevelDBFS = -120
+        startReceive()
     }
 
     func clearReceive() {
@@ -883,11 +908,15 @@ final class RadioModemViewModel: ObservableObject {
             case .decodedText(let message):
                 decodedMessages.append(message)
                 history.add(.text(message))
+                // Any decode proves the input carries real signals again.
+                degradedInputRestarts = 0
                 if txSequenceActive, message.mode == .ft8 {
                     // WSJT-X's watchdog: activity keeps the auto-sequence alive.
                     txSequenceLastDecode = Date()
                     ft8ProcessMessage(message, tapped: false)
                 }
+            case .inputDegraded:
+                restartCaptureForDegradedInput()
             }
         }
     }

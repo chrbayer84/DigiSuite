@@ -127,6 +127,9 @@ enum ReceiveEvent: Sendable {
     case pictureRows(id: UUID, from: Int, count: Int, rgba: Data)
     case pictureFinished(RadioPicture)
     case decodedText(DecodedText)
+    /// The capture content shows the degraded-input signature (elevated noise floor,
+    /// no signals) while taps keep flowing — the receiver asks for a full restart.
+    case inputDegraded
 }
 
 protocol ReceiveModem: AnyObject {

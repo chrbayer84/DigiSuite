@@ -224,14 +224,40 @@ so the same failure mode is recognized instantly if it reappears.
     ring's stale backlog as "now" (back-dating the whole stream); it now clears the
     ring and drops the batch so the next tick starts truthfully at the wall clock.
 
+17. **Recurring degraded input in pure RX.** Field result after the churn fix: a
+    manual stop/RX recovers the dead input, but it *degrades again within minutes
+    of pure receive* — so the per-TX session churn was a trigger, not the root
+    cause. The signature (floor ~10 dB above the session's healthy baseline, no
+    signals, taps flowing) is an iOS input-side state change; the suspects are
+    silent mode reversion (AGC re-engaging), an input-port switch, or a stale tap
+    after a wired-headset re-enumeration. Three-layer response:
+    (a) handle `AVAudioEngineConfigurationChange` (previously unhandled — the
+    canonical signal that the input's I/O changed under the engine): remove tap,
+    stop engine, reinstall tap against the current format, restart; engine work on
+    the engine queue, shared state (inputRate/resampler) via the drain queue.
+    (b) a decoder content watchdog: a leaky floor baseline (self-calibrating,
+    rises 0.25 dB/slot) with the trigger `floor - baseline > 6 dB && peak -
+    floor < 25 dB` for 6 consecutive slots emits `.inputDegraded`; the view model
+    then performs the user's proven remedy automatically (full capture stop +
+    start), capped at 3 attempts per episode and reset by the first decode that
+    proves recovery. (c) before restarting, `logSessionState` records the live
+    session mode, category, and input port — the smoking gun: `mode=default`
+    means mode reversion, a changed `input=` means a port switch, unchanged
+    configuration means the input unit itself degraded (and the config-change
+    notification missed it).
+
 ## Open issues
 
-- **Field verification pending** for the session-churn fix round (feed suppression +
-  hosted playback, truthful block dating, honest >1 s re-anchor): needs a live
+- **Field verification pending** for this round (feed suppression + hosted playback,
+  truthful block dating, config-change handling, content watchdog): needs a live
   multi-slot reply cycle plus a long RX soak. With suppression, the `audio` category
   should show NO `input route=` lines at all during a QSO (the engine never
-  restarts), and `ft8` slots should stay wall-clock aligned through and after every
-  transmission (slot numbers matching UTC, floor around -85 dB after TX as before).
+  restarts mid-cycle), and `ft8` slots should stay wall-clock aligned through and
+  after every transmission (slot numbers matching UTC, floor around -85 dB after
+  TX as before). If the pure-RX degradation recurs, the watchdog should fire within
+  ~90 s: `input degraded: floor -75 vs baseline -85 ...` in `ft8`, followed by
+  `input degraded: mode=... category=... input=...` in `audio` — those two lines
+  are the diagnosis (mode reversion vs port switch vs unit degradation). Send them.
 - **Residual unexplained starvation**: in the incident log the drain tick ran ~285 ms
   apart for ~60 s (losses growing ~200 ms per tick) with no code-level owner on the
   drain queue. The churn fix removes the observed trigger (the degraded input), and

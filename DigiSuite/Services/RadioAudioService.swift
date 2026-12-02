@@ -213,11 +213,7 @@ final class RadioAudioCaptureService {
         lastTapDate = Date()
         lastWatchdogAt = .distantPast
         resumeAttempts = 0
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            guard let self, let channels = buffer.floatChannelData else { return }
-            self.lastTapDate = Date()
-            self.ring.write(channels[0], count: Int(buffer.frameLength))
-        }
+        installInputTap(format: format)
         engine.prepare()
         do {
             try engine.start()
@@ -228,6 +224,62 @@ final class RadioAudioCaptureService {
             input.removeTap(onBus: 0)
             throw error
         }
+    }
+
+    /// Installs the capture tap against the given input format. Shared by the
+    /// initial start and the configuration-change recovery so a stale tap (the
+    /// degraded-input failure mode: taps flowing, content dead) is never kept.
+    private func installInputTap(format: AVAudioFormat) {
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            guard let self, let channels = buffer.floatChannelData else { return }
+            self.lastTapDate = Date()
+            self.ring.write(channels[0], count: Int(buffer.frameLength))
+        }
+    }
+
+    /// The engine's I/O configuration changed underneath it (wired-headset
+    /// re-enumeration, sample-rate renegotiation): the installed tap is now stale,
+    /// which on device shows up as taps flowing with dead content. Reinstall the tap
+    /// against the new format and restart the engine; the short gap is bridged by
+    /// the drain's silence handling. Engine work happens here (engine queue);
+    /// state shared with the drain is routed through its queue.
+    private func restartForConfigurationChange() {
+        guard running else { return }
+        let session = AVAudioSession.sharedInstance()
+        radioAudioLog.warning("engine configuration changed; reinstalling input tap route=\(session.currentRoute.inputs.first?.portName ?? "?", privacy: .public) mode=\(session.mode.rawValue, privacy: .public)")
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        engine.stop()
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            // No input right now: fall back to the interruption machinery, which
+            // retries with caps and reports to the user.
+            resumeAfterInterruption()
+            return
+        }
+        do {
+            engine.prepare()
+            try engine.start()
+        } catch {
+            radioAudioLog.error("restart after configuration change failed: \(error.localizedDescription, privacy: .public)")
+            resumeAfterInterruption()
+            return
+        }
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            self.inputRate = format.sampleRate
+            self.resampler.reset(sourceRate: format.sampleRate)
+            self.installInputTap(format: format)
+            self.lastTapDate = Date()
+        }
+    }
+
+    /// Logs the live session state — the smoking-gun record when the content
+    /// watchdog fires: a reverted mode or a switched input port names the root
+    /// cause; an unchanged configuration means the input unit itself degraded.
+    func logSessionState(_ reason: String) {
+        let session = AVAudioSession.sharedInstance()
+        radioAudioLog.warning("\(reason, privacy: .public): mode=\(session.mode.rawValue, privacy: .public) category=\(session.category.rawValue, privacy: .public) input=\(session.currentRoute.inputs.first?.portName ?? "?", privacy: .public)")
     }
 
     func stop() {
@@ -356,6 +408,12 @@ final class RadioAudioCaptureService {
                 }
             @unknown default:
                 break
+            }
+        })
+        observers.append(center.addObserver(forName: AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            guard let self, self.running else { return }
+            radioAudioEngineQueue.async { [weak self] in
+                self?.restartForConfigurationChange()
             }
         })
     }

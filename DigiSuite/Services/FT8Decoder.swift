@@ -51,6 +51,12 @@ final class FT8Decoder: ReceiveModem {
     // audio begins, advanced by whole slots, never recomputed from the clock.
     private var nextSlotStart: Double = 0
     private var haveSlotGrid = false
+    // Input-degradation watchdog: the field failure mode where the iOS input turns
+    // into elevated hiss with no signals (taps still flowing) and only a full
+    // capture restart recovers it. The floor baseline is a slowly-rising minimum,
+    // so it self-calibrates to the setup's healthy noise floor.
+    private var floorBaselineDB: Float = -120
+    private var degradedSlotCount = 0
 
     init() {
         let fftSize = self.fftSize
@@ -72,6 +78,8 @@ final class FT8Decoder: ReceiveModem {
         rawBufferStartDate = nil
         hashes.removeAll(keepingCapacity: true)
         haveSlotGrid = false
+        floorBaselineDB = -120
+        degradedSlotCount = 0
         return []
     }
 
@@ -229,6 +237,24 @@ final class FT8Decoder: ReceiveModem {
                 for bin in lowerBin...upperBin {
                     let value = waterfall[base + bin]
                     if value > peakDB { peakDB = value }
+                }
+            }
+            // Content watchdog: an elevated floor (vs. the session's own baseline)
+            // together with no signal peak is the degraded-input signature. Require
+            // six consecutive such slots (~90 s) so a quiet band or a squelch
+            // opening cannot trip it on a single slot; a decodable signal anywhere
+            // in the window resets the count.
+            if floorDB > -100 {
+                floorBaselineDB = min(floorDB, floorBaselineDB + 0.25)
+                if floorDB - floorBaselineDB > 6 && peakDB - floorDB < 25 {
+                    degradedSlotCount += 1
+                    if degradedSlotCount >= 6 {
+                        degradedSlotCount = 0
+                        ft8Log.error("input degraded: floor \(Int(floorDB))dB vs baseline \(Int(self.floorBaselineDB))dB for 6 slots; requesting capture restart")
+                        events.append(.inputDegraded)
+                    }
+                } else {
+                    degradedSlotCount = 0
                 }
             }
             for (text, snr) in decodeWindow(startBlock: startBlock, blockCount: windowBlocks) {
