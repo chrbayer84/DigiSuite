@@ -362,7 +362,7 @@ final class RadioModemViewModel: ObservableObject {
         guard selectedMode == .ft8 else { return }
         guard !callsign.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         if transmitting {
-            player.stop()
+            stopTransmissionAudio()
             transmitting = false
         }
         txSequenceGeneration += 1
@@ -387,7 +387,7 @@ final class RadioModemViewModel: ObservableObject {
         guard txSequenceActive else { return }
         txSequenceActive = false
         txSequenceGeneration += 1
-        player.stop()
+        stopTransmissionAudio()
         transmitting = false
     }
 
@@ -462,8 +462,7 @@ final class RadioModemViewModel: ObservableObject {
                     if !self.listening { self.resumeAfterTransmission() }
                     return
                 }
-                self.player.play(left: samples, rightToneHz: rightToneHz, sampleRate: 12_000,
-                                 hostEngine: self.capture.isRunning ? self.capture.audioEngine : nil,
+                self.transmitAudio(left: samples, rightToneHz: rightToneHz,
                                  completion: { [weak self] in
                                      DispatchQueue.main.async {
                                          self?.txSequenceTransmissionDidFinish(generation: generation)
@@ -725,6 +724,27 @@ final class RadioModemViewModel: ObservableObject {
         captureWasRunningBeforeTransmission = false
     }
 
+    /// All transmit audio funnels through here: while the capture engine runs, the
+    /// transmission plays through it (the player has been connected since engine
+    /// start, so there are no session or graph changes mid-reception); otherwise the
+    /// standalone player configures a .playback session.
+    private func transmitAudio(left: [Float], rightToneHz: Double?,
+                               completion: @escaping () -> Void, failure: @escaping (Error) -> Void) {
+        if capture.isRunning {
+            capture.playTransmission(left: left, rightToneHz: rightToneHz,
+                                     completion: completion, failure: failure)
+        } else {
+            player.play(left: left, rightToneHz: rightToneHz, sampleRate: 12_000,
+                        completion: completion, failure: failure)
+        }
+    }
+
+    /// Stops transmit audio regardless of which engine was playing it.
+    private func stopTransmissionAudio() {
+        capture.stopTransmission()
+        player.stop()
+    }
+
     /// The capture content shows the degraded-input signature (elevated floor, no
     /// signals, taps flowing) — the failure mode that recovers only on a full session
     /// teardown and restart, exactly like tapping Stop and RX by hand. Capped so a
@@ -801,7 +821,7 @@ final class RadioModemViewModel: ObservableObject {
                     return
                 }
                 self.status = .receiving(mode: "Transmitting \(sstv.name)", line: 0, totalLines: sstv.lines)
-                self.player.play(left: samples, rightToneHz: rightToneHz, sampleRate: 12_000,
+                self.transmitAudio(left: samples, rightToneHz: rightToneHz,
                                  completion: { [weak self] in
                                      DispatchQueue.main.async {
                                          self?.transmitting = false
@@ -848,14 +868,14 @@ final class RadioModemViewModel: ObservableObject {
                 let delay = max(0, boundary + 0.5 - now)
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     guard let self, self.transmitting else { return }
-                    self.status = .receiving(mode: "Transmitting FT8", line: 0, totalLines: 0)
-                    self.player.play(left: samples, rightToneHz: rightToneHz, sampleRate: 12_000,
-                                     completion: { [weak self] in
-                                         DispatchQueue.main.async {
-                                             self?.transmitting = false
-                                             self?.status = .complete("FT8 message sent")
-                                         }
-                                     },
+                     self.status = .receiving(mode: "Transmitting FT8", line: 0, totalLines: 0)
+                     self.transmitAudio(left: samples, rightToneHz: rightToneHz,
+                                      completion: { [weak self] in
+                                          DispatchQueue.main.async {
+                                              self?.transmitting = false
+                                              self?.status = .complete("FT8 message sent")
+                                          }
+                                      },
                                      failure: { [weak self] error in
                                          DispatchQueue.main.async {
                                              self?.transmitting = false
@@ -870,7 +890,7 @@ final class RadioModemViewModel: ObservableObject {
 
     func stopTransmit() {
         cancelTxSequence()
-        player.stop()
+        stopTransmissionAudio()
         transmitting = false
         // A sequence transmission suppressed the feed instead of stopping the capture;
         // re-open it so reception continues without a manual restart.

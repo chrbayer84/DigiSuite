@@ -27,7 +27,7 @@ History is local-only; reception is foreground-only; PTT is a right-channel VOX 
 | `DigiSuite/Services/FT8Encoder.swift` | 79-tone generation with configurable carrier (200-2999 Hz). |
 | `DigiSuite/Services/FT8Message.swift` | 77-bit message codec incl. type-4 nonstandard calls; callsign hashes remembered at 22/12/10-bit widths. |
 | `DigiSuite/Services/FT8Constants.swift` | LDPC tables, Costas, Gray map. |
-| `DigiSuite/Services/RadioAudioService.swift` | Capture (route rate -> 12 kHz decimation in the drain, 10 s ring, 1.5 s tap watchdog, auto-resume), feed suppression for transmissions (engine/session untouched), `RadioAudioPlayer` (hosted playback on the capture engine, configure-once standalone engine); os_log category `audio`. |
+| `DigiSuite/Services/RadioAudioService.swift` | Capture (route rate -> 12 kHz decimation in the drain, 10 s ring, 1.5 s tap watchdog, auto-resume, config-change recovery), feed suppression for transmissions (engine/session untouched), transmission playback through the capture engine's permanently-connected player (`playTransmission`), standalone `.playback` player only for TX from idle; os_log category `audio`. |
 | `DigiSuite/Services/RadioReceivePipeline.swift` | Serial pipeline: mode decoder + shared spectrum analyzer. Fed on the dedicated `radio.receive.decode` queue, never on the drain queue. |
 | `DigiSuite/Services/SpectrumAnalyzer.swift` | Waterfall source: averages 4 hop spectra per display line (~4 lines/s), WSJT-X `m_waterfallAvg` style. |
 | `DigiSuite/Services/Robot36Decoder.swift` | SSTV mode catalog + `SSTVDecoder` (VIS auto-detect, 1 ms frames). |
@@ -57,7 +57,8 @@ current slot if we are < 2.5 s into it (at its +0.5 s lead-in, else immediately)
 otherwise the next matching slot. Each transmission gates the decoder feed (the
 capture engine and audio session keep running untouched; the drain drops captured
 audio while keeping the stream clock advancing) and plays through the capture engine
-(hosted playback, zero session changes). Own message recorded into the decoded pane
+(hosted playback on the player that has been connected since engine start — zero
+session, category, or graph changes). Own message recorded into the decoded pane
 in red; the feed re-opens ~1.8 s before the station's next slot. Decodes drive the WSJT-X processMessage decision table
 (grid -> Tx2, report -> Tx3, R+rpt -> Tx4 RRR, RRR/RR73 -> Tx5 73, their 73 ->
 complete). Nonstandard own calls use the genStdMsgs type-4 forms. A 6-minute no-decode
@@ -246,10 +247,27 @@ so the same failure mode is recognized instantly if it reappears.
     configuration means the input unit itself degraded (and the config-change
     notification missed it).
 
+18. **TX crash: 'player started when in a disconnected state'.** The first hosted-
+    playback design wired the mixer/output into the *running, input-only* capture
+    engine at fire time. CoreAudio renegotiated the render graph for the new output
+    path: the engine stopped itself (`Engine is not running ... Cannot play yet!`),
+    the input wedged, the watchdog restarted the engine, and that restart left the
+    player node disconnected while the player's own bookkeeping still believed it
+    connected — the next `play()` threw an uncaught NSException. Fix: the canonical
+    full-duplex graph — the transmission player is attached and connected (12 kHz
+    stereo, mixer -> output) at capture start, BEFORE the engine ever runs, so a
+    transmission is only `scheduleBuffer + play`: no session, no category, no graph
+    changes at TX time, and no state in which the player can be disconnected. All
+    transmit audio funnels through one view-model facade: capture engine while
+    receiving, standalone `.playback` engine otherwise. The standalone
+    `RadioAudioPlayer.stop()` is now a no-op when idle — its teardown deactivates
+    the shared session, which would otherwise kill a running capture.
+
 ## Open issues
 
-- **Field verification pending** for this round (feed suppression + hosted playback,
-  truthful block dating, config-change handling, content watchdog): needs a live
+- **Field verification pending** for this round (feed suppression + engine-resident
+  playback, truthful block dating, config-change handling, content watchdog): needs a
+  live
   multi-slot reply cycle plus a long RX soak. With suppression, the `audio` category
   should show NO `input route=` lines at all during a QSO (the engine never
   restarts mid-cycle), and `ft8` slots should stay wall-clock aligned through and
