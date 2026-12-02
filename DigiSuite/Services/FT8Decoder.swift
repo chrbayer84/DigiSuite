@@ -239,22 +239,21 @@ final class FT8Decoder: ReceiveModem {
                     if value > peakDB { peakDB = value }
                 }
             }
-            // Content watchdog: an elevated floor (vs. the session's own baseline)
-            // together with no signal peak is the degraded-input signature. Require
-            // six consecutive such slots (~90 s) so a quiet band or a squelch
-            // opening cannot trip it on a single slot; a decodable signal anywhere
-            // in the window resets the count.
+            // Content watchdog: an elevated floor (vs. the session's own slowly
+            // adapting baseline) with no decodes is the degraded-input signature.
+            // The count decays on healthy slots instead of resetting, so windows
+            // interleaved with drain-loss silence cannot hide a sustained episode.
             if floorDB > -100 {
                 floorBaselineDB = min(floorDB, floorBaselineDB + 0.25)
-                if floorDB - floorBaselineDB > 6 && peakDB - floorDB < 25 {
+                if floorDB - floorBaselineDB > 6 {
                     degradedSlotCount += 1
                     if degradedSlotCount >= 6 {
                         degradedSlotCount = 0
-                        ft8Log.error("input degraded: floor \(Int(floorDB))dB vs baseline \(Int(self.floorBaselineDB))dB for 6 slots; requesting capture restart")
+                        ft8Log.error("input degraded: floor \(Int(floorDB))dB vs baseline \(Int(self.floorBaselineDB))dB; requesting capture restart")
                         events.append(.inputDegraded)
                     }
-                } else {
-                    degradedSlotCount = 0
+                } else if degradedSlotCount > 0 {
+                    degradedSlotCount -= 1
                 }
             }
             for (text, snr) in decodeWindow(startBlock: startBlock, blockCount: windowBlocks) {

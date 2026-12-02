@@ -139,6 +139,83 @@ protocol ReceiveModem: AnyObject {
     func reset() -> [ReceiveEvent]
 }
 
+/// Port of WSJT-X's processMessage reply decision (mainwindow.cpp) for the FT8
+/// standard exchange. Pure so the full QSO advance can be unit-tested. The
+/// reference matches the addressee against the station's BASE callsign ("DE"
+/// forms included), not the full string, so base/hashed message forms count as
+/// being called; for plain calls base == full and nothing changes.
+enum FT8ReplyDecision {
+    enum Outcome: Equatable {
+        /// Arm Tx<N> (1...6) with the new QSO progress.
+        case step(Int, FT8QSOProgress)
+        /// Their sign-off: cease auto-TX (WSJT-X sends nothing).
+        case complete
+        /// Not addressed to us / nothing to act on.
+        case ignore
+        /// Tapped fallback: start the exchange at Tx1 ("just work them").
+        case justWork
+    }
+
+    static func decide(message: String, myCall: String, dxCallsign: String,
+                       progress: FT8QSOProgress, tapped: Bool) -> Outcome {
+        let my = myCall.trimmingCharacters(in: .whitespaces).uppercased()
+        let dx = dxCallsign.trimmingCharacters(in: .whitespaces).uppercased()
+        let words = message.split(separator: " ").map {
+            $0.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+        }
+        guard !my.isEmpty, words.count >= 3 else { return .ignore }
+        let toCall = words[0].uppercased()
+        let fromCall = words[1].uppercased()
+        let last = words.last?.uppercased() ?? ""
+        let myBase = FT8Message.baseCallsign(of: my)
+        let dxBase = FT8Message.baseCallsign(of: dx)
+
+        let calling = tapped && (toCall == "CQ" || toCall == "QRZ")
+        if calling { return .justWork }
+        // Reference: the addressee is matched by base call (or "DE"); the sender by
+        // the partner's call/base.
+        guard toCall == my || toCall == myBase || toCall == "DE" else {
+            return tapped ? .justWork : .ignore
+        }
+        guard fromCall == dx || fromCall == dxBase else {
+            return tapped ? .justWork : .ignore
+        }
+
+        // WSJT-X: RRR and RR73 always answer with Tx5 (our 73) — even if we already
+        // sent RRR (ROGERS). A plain 73 once we are in ROGERS/SIGNOFF ends the QSO
+        // without another TX.
+        if last == "RRR" || last == "RR73" {
+            return .step(5, .signoff)
+        }
+        if last == "73" {
+            if progress == .rogers || progress == .signoff {
+                return .complete
+            }
+            return tapped ? .justWork : .ignore
+        }
+        if last == "R" && progress != .report {
+            return .step(4, .rogers)
+        }
+        if last.hasPrefix("R-") || last.hasPrefix("R+") {
+            return .step(4, .rogers)
+        }
+        if let value = Int(last), (-50...49).contains(value) {
+            return .step(3, .rogerReport)
+        }
+        if isFT8Grid(last) {
+            return .step(2, .report)
+        }
+        return tapped ? .justWork : .ignore
+    }
+
+    static func isFT8Grid(_ word: String) -> Bool {
+        let chars = Array(word.uppercased())
+        guard chars.count == 4 else { return false }
+        let letters: ClosedRange<Character> = "A"..."R"
+        return letters.contains(chars[0]) && letters.contains(chars[1]) && chars[2].isNumber && chars[3].isNumber
+    }
+}
+
 /// Transmitters keep payload types mode-specific while sharing the app's audio output path.
 protocol TransmitModem {
     associatedtype Payload

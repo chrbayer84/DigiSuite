@@ -281,76 +281,21 @@ final class RadioModemViewModel: ObservableObject {
         if let snr = message.snr {
             report = String(format: "%+03d", Int32(clamping: snr))
         }
-        let my = callsign.trimmingCharacters(in: .whitespaces).uppercased()
-        let dx = dxCallsign.trimmingCharacters(in: .whitespaces).uppercased()
-        let words = message.text.split(separator: " ").map {
-            $0.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
-        }
-        guard !my.isEmpty, words.count >= 3 else { return }
-        let toCall = words[0].uppercased()
-        let fromCall = words[1].uppercased()
-        let last = words.last?.uppercased() ?? ""
-
-        func justWorkThem() {
+        switch FT8ReplyDecision.decide(message: message.text, myCall: callsign,
+                                       dxCallsign: dxCallsign, progress: txSequenceProgress,
+                                       tapped: tapped) {
+        case .step(let number, let progress):
+            txSequenceStep = number
+            txSequenceProgress = progress
+        case .complete:
+            txSequenceStep = 6
+            completeTxSequence()
+        case .justWork:
             txSequenceStep = 1
             txSequenceProgress = .replying
+        case .ignore:
+            break
         }
-
-        if tapped && (toCall == "CQ" || toCall == "QRZ") {
-            justWorkThem()
-            return
-        }
-        guard toCall == my || toCall == "DE" else {
-            if tapped { justWorkThem() }
-            return
-        }
-        guard fromCall == dx else {
-            if tapped { justWorkThem() }
-            return
-        }
-
-        // WSJT-X's processMessage (mainwindow.cpp): RRR and RR73 always answer
-        // with Tx5 (our 73) — even if we already sent RRR (ROGERS). Only a plain
-        // "73" once we are in ROGERS/SIGNOFF ends the QSO without another TX.
-        // Completing on RRR would cancel the already-scheduled 73.
-        if last == "RRR" || last == "RR73" {
-            txSequenceStep = 5
-            txSequenceProgress = .signoff
-            return
-        }
-        if last == "73" {
-            if txSequenceProgress == .rogers || txSequenceProgress == .signoff {
-                // Their sign-off ends the QSO: cease auto-TX (WSJT-X sends nothing).
-                txSequenceStep = 6
-                completeTxSequence()
-                return
-            }
-            if tapped { justWorkThem() }
-            return
-        }
-        if last.hasPrefix("R-") || last.hasPrefix("R+") {
-            txSequenceStep = 4
-            txSequenceProgress = .rogers
-            return
-        }
-        if let value = Int(last), (-50...49).contains(value) {
-            txSequenceStep = 3
-            txSequenceProgress = .rogerReport
-            return
-        }
-        if Self.isFT8Grid(last) {
-            txSequenceStep = 2
-            txSequenceProgress = .report
-            return
-        }
-        if tapped { justWorkThem() }
-    }
-
-    private static func isFT8Grid(_ word: String) -> Bool {
-        let chars = Array(word)
-        guard chars.count == 4 else { return false }
-        let letters: ClosedRange<Character> = "A"..."R"
-        return letters.contains(chars[0]) && letters.contains(chars[1]) && chars[2].isNumber && chars[3].isNumber
     }
 
     // MARK: - FT8 auto-sequence engine
@@ -578,9 +523,24 @@ final class RadioModemViewModel: ObservableObject {
             guard let self else { return }
             decodeQueue.async {
                 let output = pipeline.process(chunk)
+                // Decodes drive the auto-sequence's slot decisions: deliver them
+                // straight to the main queue (queue semantics). They previously rode
+                // the UI flush's asyncAfter timer, which on device ran tens of
+                // seconds late under load — the RRR was decoded on time but applied
+                // only after the next fire had already re-sent the previous step.
+                var urgent: [ReceiveEvent] = []
+                var relaxed: [ReceiveEvent] = []
+                for event in output.events {
+                    if case .decodedText = event { urgent.append(event) } else { relaxed.append(event) }
+                }
+                if !urgent.isEmpty {
+                    DispatchQueue.main.async {
+                        self.apply(urgent)
+                    }
+                }
                 flushLock.lock()
                 pendingRows.append(contentsOf: output.spectrumRows)
-                pendingEvents.append(contentsOf: output.events)
+                pendingEvents.append(contentsOf: relaxed)
                 let shouldScheduleFlush = !flushScheduled
                 flushScheduled = true
                 flushLock.unlock()
@@ -620,6 +580,11 @@ final class RadioModemViewModel: ObservableObject {
                 self.listening = false
                 self.status = .error(message)
                 self.errorMessage = message
+            }
+        }
+        capture.onDegradedInput = { [weak self] reason in
+            DispatchQueue.main.async {
+                self?.restartCaptureForDegradedInput(reason: reason)
             }
         }
         inputName = Self.activeInputName
@@ -745,20 +710,20 @@ final class RadioModemViewModel: ObservableObject {
         player.stop()
     }
 
-    /// The capture content shows the degraded-input signature (elevated floor, no
-    /// signals, taps flowing) — the failure mode that recovers only on a full session
-    /// teardown and restart, exactly like tapping Stop and RX by hand. Capped so a
-    /// misdetection cannot restart-loop the capture; the counter resets as soon as a
-    /// real decode proves the input recovered.
-    private func restartCaptureForDegradedInput() {
+    /// The capture pipeline is losing sustained audio (ring overflow) or its content
+    /// shows the degraded-input signature — both are failure modes that recover only
+    /// on a full session teardown and restart, exactly like tapping Stop and RX by
+    /// hand. Capped so a misdetection cannot restart-loop the capture; the counter
+    /// resets as soon as a real decode proves the input recovered.
+    private func restartCaptureForDegradedInput(reason: String) {
         guard listening, !transmitting else { return }
         degradedInputRestarts += 1
         guard degradedInputRestarts <= 3 else {
             sequenceLog.error("input still degraded after \(self.degradedInputRestarts - 1) restarts; giving up")
             return
         }
-        capture.logSessionState("input degraded")
-        sequenceLog.error("restarting capture after degraded input (attempt \(self.degradedInputRestarts))")
+        capture.logSessionState(reason)
+        sequenceLog.error("restarting capture: \(reason, privacy: .public) (attempt \(self.degradedInputRestarts))")
         capture.stop()
         apply(receivePipeline.reset())
         listening = false
@@ -936,7 +901,7 @@ final class RadioModemViewModel: ObservableObject {
                     ft8ProcessMessage(message, tapped: false)
                 }
             case .inputDegraded:
-                restartCaptureForDegradedInput()
+                restartCaptureForDegradedInput(reason: "elevated noise floor, no signals")
             }
         }
     }

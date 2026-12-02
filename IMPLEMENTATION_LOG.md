@@ -263,19 +263,53 @@ so the same failure mode is recognized instantly if it reappears.
     `RadioAudioPlayer.stop()` is now a no-op when idle — its teardown deactivates
     the shared session, which would otherwise kill a running capture.
 
+19. **Starved GCD timers: the drain-timer death spiral and the late-decode state
+    machine.** The loss arithmetic in the field log is conclusive: each
+    `buffer overflow: ~N ms lost` line loses exactly `(tick interval - 85 ms)`, so
+    the 10 ms repeating DispatchSourceTimer on the drain queue was actually firing
+    at 100-800 ms within minutes of a fresh start (the 10 s ring silently fills at
+    the deficit rate, then loses audio forever while the waterfall keeps scrolling
+    on the trickle — "audio no longer coming in" with floor pinned at line hiss).
+    The same starvation hit the *decode event path*: decoded messages were applied
+    to the state machine through the UI flush's `asyncAfter(0.1)` timer, and one
+    resume scheduled for wall T+1.8 ran ~30 s late (grid anchored `first=0043`
+    when the TX ended at 0013) — the DX's `DL4YA WA4YA RRR` was decoded on time but
+    applied only after the next fire had re-sent step 3, so the 73 was never armed
+    automatically. Fixes:
+    (a) **Tap-driven draining**: every tap callback schedules a drain pass on the
+    processing queue; the pass empties the ring in bounded 4096-sample slices (same
+    lock hold times as before). The audio path no longer depends on any GCD timer;
+    the repeating timer remains only as a 500 ms staleness/loss watchdog.
+    (b) **Decode events go straight to the main queue** (queue semantics, not
+    timer semantics) the moment the decode produces them; only spectrum rows ride
+    the coalesced flush.
+    (c) **Loss-health auto-restart**: an exponentially-decaying (tau ~20 s) total
+    of ring losses crossing 1 s fires `onDegradedInput`, and the view model
+    performs the user's proven remedy (full capture stop + start), capped at 3
+    attempts per episode and reset by the first real decode. The decoder's
+    floor-elevation watchdog now uses a decaying counter (interleaved
+    silence-inserted windows no longer reset it) and dropped the peak-gap
+    condition that kept it from ever firing during the measured death.
+    (d) The processMessage decision moved into the pure, unit-tested
+    `FT8ReplyDecision` (RadioModemModels.swift) with the reference's matching
+    semantics (addressee by base call or "DE", partner by call/base — a no-op for
+    plain calls, correct for compound forms later).
+
 ## Open issues
 
-- **Field verification pending** for this round (feed suppression + engine-resident
-  playback, truthful block dating, config-change handling, content watchdog): needs a
-  live
-  multi-slot reply cycle plus a long RX soak. With suppression, the `audio` category
-  should show NO `input route=` lines at all during a QSO (the engine never
-  restarts mid-cycle), and `ft8` slots should stay wall-clock aligned through and
-  after every transmission (slot numbers matching UTC, floor around -85 dB after
-  TX as before). If the pure-RX degradation recurs, the watchdog should fire within
-  ~90 s: `input degraded: floor -75 vs baseline -85 ...` in `ft8`, followed by
-  `input degraded: mode=... category=... input=...` in `audio` — those two lines
-  are the diagnosis (mode reversion vs port switch vs unit degradation). Send them.
+- **Field verification pending** for this round (tap-driven drain, direct decode
+  event delivery, loss-health auto-restart, FT8ReplyDecision): needs a live
+  multi-slot reply cycle plus a long RX soak. With suppression, the `audio`
+  category should show NO `input route=` lines at all during a QSO (the engine
+  never restarts mid-cycle), and `ft8` slots should stay wall-clock aligned through
+  and after every transmission (slot numbers matching UTC, floor around -85 dB
+  after TX as before). The drain should show NO `buffer overflow` lines at all
+  (tap-paced passes cannot fall behind); if starvation recurs anyway, expect
+  `capture starved: N s of audio lost recently` in `audio` followed by an
+  automatic restart with `logSessionState`'s mode/category/input record — send
+  those lines. The RRR -> 73 advance is unit-tested
+  (`testFT8ReplyDecisionStandardExchange`); watch one live exchange to confirm the
+  decode event now beats the next fire.
 - **Residual unexplained starvation**: in the incident log the drain tick ran ~285 ms
   apart for ~60 s (losses growing ~200 ms per tick) with no code-level owner on the
   drain queue. The churn fix removes the observed trigger (the degraded input), and

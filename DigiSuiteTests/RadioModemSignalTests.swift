@@ -138,6 +138,58 @@ final class RadioModemSignalTests: XCTestCase {
         }
     }
 
+    func testFT8ReplyDecisionStandardExchange() {
+        let my = "DL4YA"
+        let dx = "WA4YA"
+
+        // Tapping their CQ arms the exchange at Tx1.
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "CQ WA4YA EN37", myCall: my, dxCallsign: dx,
+                                               progress: .calling, tapped: true), .justWork)
+
+        // Their grid answer: we owe the report (Tx2).
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA WA4YA EN37", myCall: my, dxCallsign: dx,
+                                               progress: .replying, tapped: false), .step(2, .report))
+
+        // Their report: we owe R+report (Tx3).
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA WA4YA -15", myCall: my, dxCallsign: dx,
+                                               progress: .report, tapped: false), .step(3, .rogerReport))
+
+        // Their R+report: we owe RRR (Tx4).
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA WA4YA R-15", myCall: my, dxCallsign: dx,
+                                               progress: .rogerReport, tapped: false), .step(4, .rogers))
+
+        // Their RRR: the QSO is NOT over — the next TX is our 73 (Tx5).
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA WA4YA RRR", myCall: my, dxCallsign: dx,
+                                               progress: .rogerReport, tapped: false), .step(5, .signoff))
+        // ...even if we had already sent RRR.
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA WA4YA RRR", myCall: my, dxCallsign: dx,
+                                               progress: .rogers, tapped: false), .step(5, .signoff))
+        // Tapping the RRR arms the same reply.
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA WA4YA RRR", myCall: my, dxCallsign: dx,
+                                               progress: .rogerReport, tapped: true), .step(5, .signoff))
+
+        // Their combined acknowledgment + sign-off still gets our 73.
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA WA4YA RR73", myCall: my, dxCallsign: dx,
+                                               progress: .rogerReport, tapped: false), .step(5, .signoff))
+
+        // Their plain 73 once we are in ROGERS/SIGNOFF ends the QSO.
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA WA4YA 73", myCall: my, dxCallsign: dx,
+                                               progress: .rogers, tapped: false), .complete)
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA WA4YA 73", myCall: my, dxCallsign: dx,
+                                               progress: .signoff, tapped: false), .complete)
+
+        // Messages for other stations never advance the exchange.
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "K1ABC WA4XYZ RRR", myCall: my, dxCallsign: dx,
+                                               progress: .rogerReport, tapped: false), .ignore)
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA K1ABC RRR", myCall: my, dxCallsign: dx,
+                                               progress: .rogerReport, tapped: false), .ignore)
+
+        // The reference matches the addressee by base call as well, so a compound
+        // own call still recognizes messages addressed to its base form.
+        XCTAssertEqual(FT8ReplyDecision.decide(message: "DL4YA WA4YA RRR", myCall: "W1/DL4YA", dxCallsign: dx,
+                                               progress: .rogerReport, tapped: false), .step(5, .signoff))
+    }
+
     func testStreamingResamplerProducesTwelveKilohertzOutput() {
         let inputRate = 48_000.0
         let source = tone(frequency: 1_500, duration: 1, amplitude: 0.5, sampleRate: inputRate)

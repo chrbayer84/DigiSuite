@@ -157,6 +157,13 @@ final class RadioAudioCaptureService {
     // transmission by suppressing the feed instead of stopping the engine: the
     // audio session is never reconfigured across the TX/RX cycle.
     private var suppressed = false
+    // Exponentially-decaying total of ring losses (processingQueue-confined).
+    private var recentLostSeconds: Double = 0
+    private var lossTriggerArmed = true
+    /// Fires when the capture pipeline loses sustained audio (ring overflow), the
+    /// on-device signature of the starved-drain death spiral; the receiver should
+    /// restart the capture like a manual Stop/RX would.
+    var onDegradedInput: ((String) -> Void)?
     var onAudio: ((AudioChunk) -> Void)?
     var onError: ((String) -> Void)?
     /// True while the capture engine is delivering taps, including while the
@@ -269,6 +276,8 @@ final class RadioAudioCaptureService {
         lastTapDate = Date()
         lastWatchdogAt = .distantPast
         resumeAttempts = 0
+        recentLostSeconds = 0
+        lossTriggerArmed = true
         installInputTap(format: format)
         if !engine.attachedNodes.contains(txPlayer) { engine.attach(txPlayer) }
         engine.connect(txPlayer, to: engine.mainMixerNode, format: txFormat)
@@ -288,11 +297,15 @@ final class RadioAudioCaptureService {
     /// Installs the capture tap against the given input format. Shared by the
     /// initial start and the configuration-change recovery so a stale tap (the
     /// degraded-input failure mode: taps flowing, content dead) is never kept.
+    /// Every tap callback schedules a drain pass, so the drain pace follows the
+    /// hardware delivery pace instead of a (field-proven starvable) GCD timer.
     private func installInputTap(format: AVAudioFormat) {
         engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self, let channels = buffer.floatChannelData else { return }
             self.lastTapDate = Date()
-            self.ring.write(channels[0], count: Int(buffer.frameLength))
+            let count = Int(buffer.frameLength)
+            self.ring.write(channels[0], count: count)
+            self.processingQueue.async { self.drainPass() }
         }
     }
 
@@ -357,23 +370,42 @@ final class RadioAudioCaptureService {
     }
 
     private func startDrain() {
+        // The watchdog timer only watches tap staleness. Draining itself is
+        // tap-driven: every tap callback schedules a pass on the processing queue, so
+        // the drain pace follows the hardware's delivery pace exactly. The previous
+        // 10 ms repeating timer proved unreliable on device (it degraded to
+        // 100-800 ms cadence within minutes, silently filling the 10 s ring and
+        // discarding most of the captured audio while the UI kept scrolling).
         let timer = DispatchSource.makeTimerSource(queue: processingQueue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(2))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(500), leeway: .milliseconds(100))
         timer.setEventHandler { [weak self] in
             guard let self, self.running else { return }
             self.checkEngineWatchdog()
-            let drained = self.ring.drain(maximum: 4096)
-            if self.suppressed {
+            self.checkLossHealth()
+        }
+        drainTimer = timer
+        timer.resume()
+    }
+
+    /// One drain pass, scheduled by a tap callback. Empties the ring (in bounded
+    /// slices so the ring lock is never held longer than the old timer design held
+    /// it), keeping the stream clock and chunk emission on the tap's own cadence.
+    private func drainPass() {
+        guard running else { return }
+        while running {
+            let drained = ring.drain(maximum: 4096)
+            if drained.samples.isEmpty && drained.lost == 0 { return }
+            if suppressed {
                 // Reception is paused for a transmission: keep the stream clock
                 // advancing (the resampler keeps its phase) but emit nothing.
-                let dropped = self.resampler.process(drained.samples, sampleRate: self.inputRate)
-                self.totalOutputSamples += Int64(dropped.count)
-                return
+                let dropped = resampler.process(drained.samples, sampleRate: inputRate)
+                totalOutputSamples += Int64(dropped.count)
+                continue
             }
-            guard !drained.samples.isEmpty || drained.lost > 0 else { return }
             var input = drained.samples
             if drained.lost > 0 {
                 let lostSeconds = Double(drained.lost) / inputRate
+                recentLostSeconds += lostSeconds
                 if lostSeconds <= 1.0 {
                     // Audio was overwritten while the drain was stalled. Insert silence for
                     // the lost span so downstream slot timing stays anchored to wall-clock.
@@ -385,7 +417,7 @@ final class RadioAudioCaptureService {
                     // re-anchor; the FT8 decoder detects the jump and clears its history.
                     // The ring's surviving content predates the loss — relabeling it "now"
                     // would back-date the whole stream — so drop that too and let the next
-                    // tick start fresh at the new epoch.
+                    // pass start fresh at the new epoch.
                     streamStartDate = Date().addingTimeInterval(-Double(totalOutputSamples) / 12_000)
                     ring.clear()
                     radioAudioLog.warning("buffer overflow: ~\(Int(lostSeconds * 1000)) ms of audio lost, stream re-anchored")
@@ -410,8 +442,20 @@ final class RadioAudioCaptureService {
             self.totalOutputSamples += Int64(output.count)
             self.onAudio?(chunk)
         }
-        drainTimer = timer
-        timer.resume()
+    }
+
+    /// Exponentially-decaying (tau ~20 s) total of ring losses. Sustained drain
+    /// starvation saturates it far above the threshold within seconds, while an
+    /// occasional tens-of-ms hiccup cannot reach it.
+    private func checkLossHealth() {
+        recentLostSeconds *= 0.975
+        guard recentLostSeconds > 1.0, lossTriggerArmed else { return }
+        lossTriggerArmed = false
+        radioAudioLog.error("capture starved: \(String(format: "%.1f", self.recentLostSeconds), privacy: .public) s of audio lost recently; requesting restart")
+        let reason = "capture starved (\(Int(recentLostSeconds)) s lost recently)"
+        DispatchQueue.main.async { [weak self] in
+            self?.onDegradedInput?(reason)
+        }
     }
 
     /// Restarts capture after the tap goes silent without an interruption notice,
