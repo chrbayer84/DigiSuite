@@ -78,6 +78,8 @@ enum WaterfallPalette {
         (1, SIMD3(1, 1, 1))
     ]
 
+    static let bucketCount = 32
+
     static func color(level: Float, floor: Float = -88, range: Float = 55) -> SIMD3<Float> {
         let normalized = min(1, max(0, (level - floor) / range))
         for index in 0..<(stops.count - 1) where normalized <= stops[index + 1].0 {
@@ -87,5 +89,17 @@ enum WaterfallPalette {
             return c0 + (c1 - c0) * t
         }
         return stops[stops.count - 1].1
+    }
+
+    /// Quantized palette bucket for batched drawing: one path per bucket instead of
+    /// one fill (and one Color allocation) per waterfall cell.
+    static func bucketIndex(level: Float, floor: Float = -88, range: Float = 55) -> Int {
+        let clamped = min(max(level, floor), floor + range)
+        let scaled = Int((clamped - floor) / range * Float(bucketCount - 1))
+        return min(bucketCount - 1, max(0, scaled))
+    }
+
+    static func bucketColor(_ bucket: Int, floor: Float = -88, range: Float = 55) -> SIMD3<Float> {
+        color(level: floor + range * Float(bucket) / Float(bucketCount - 1))
     }
 }

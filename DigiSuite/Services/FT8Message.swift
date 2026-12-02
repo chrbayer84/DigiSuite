@@ -128,6 +128,34 @@ enum FT8Message {
         return UInt32((product >> 42) & 0x3FFFFF)
     }
 
+    /// Remembers a decoded callsign under all three hash widths (22/12/10 bits), like
+    /// the reference's hash interface, so later hashed forms of it can render.
+    static func rememberCallsign(_ callsign: String, hashes: inout [UInt32: String]) {
+        let hash = saveCallsignHash(callsign)
+        guard hash != 0 else { return }
+        hashes[hash] = callsign
+        hashes[hash >> 10] = callsign
+        hashes[hash >> 12] = callsign
+    }
+
+    /// True when the callsign fits the standard 28-bit field, so plain type-1
+    /// messages can carry it. Compound calls like W1/DL4YA do not.
+    static func isStandardCallsign(_ callsign: String) -> Bool {
+        guard let (value, _) = pack28(callsign) else { return false }
+        return value >= UInt32(maxTokens) + UInt32(max22)
+    }
+
+    /// The base callsign of a compound form, like WSJT-X's Radio::base_callsign:
+    /// the segment after the last slash that packs as a standard call.
+    static func baseCallsign(of callsign: String) -> String {
+        let upper = callsign.uppercased()
+        let parts = upper.split(separator: "/").map(String.init)
+        for part in parts.reversed() where packBasecall(part) >= 0 {
+            return part
+        }
+        return parts.last ?? upper
+    }
+
     // MARK: - Basecall packing (28-bit standard callsign)
 
     static func packBasecall(_ callsign: String) -> Int32 {
@@ -229,7 +257,7 @@ enum FT8Message {
         if ip != 0 {
             if i3 == 1 { result += "/R" } else if i3 == 2 { result += "/P" }
         }
-        hashes[saveCallsignHash(result)] = result
+        rememberCallsign(result, hashes: &hashes)
         return result
     }
 
@@ -242,7 +270,7 @@ enum FT8Message {
         }
         let result = String(c11).trimmingCharacters(in: .whitespaces)
         if result.count >= 3 {
-            hashes[saveCallsignHash(result)] = result
+            rememberCallsign(result, hashes: &hashes)
         }
         return result
     }
@@ -496,7 +524,9 @@ enum FT8Message {
             return (UInt32(maxTokens) + UInt32(max22) + UInt32(n28), ip)
         }
         if length >= 3 && length <= 11 {
-            return (UInt32(maxTokens) + saveCallsignHash(callsign), 0)
+            // Hash forms arrive with display brackets; hash the bare callsign.
+            let bare = callsign.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+            return (UInt32(maxTokens) + saveCallsignHash(bare), 0)
         }
         return nil
     }
@@ -557,6 +587,10 @@ enum FT8Message {
     }
 
     static func encodeStandard(_ callTo: String, _ callDe: String, _ extra: String) -> [UInt8]? {
+        // Angle brackets mark the type-4 (nonstandard call) forms; type 1 never
+        // carries them, or a bracketed call would silently become a plain call.
+        if callTo.contains("<") || callTo.contains(">")
+            || callDe.contains("<") || callDe.contains(">") { return nil }
         guard let (n28a, ipa) = pack28(callTo),
               let (n28b, ipb) = pack28(callDe) else { return nil }
 
@@ -610,7 +644,8 @@ enum FT8Message {
         if icq == 0 {
             let deChars = Array(callDe)
             iflip = (deChars.first == "<" && deChars.last == ">") ? 1 : 0
-            let call12 = iflip == 0 ? callTo : callDe
+            let call12Raw = iflip == 0 ? callTo : callDe
+            let call12 = call12Raw.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
             call58 = iflip == 0 ? callDe : callTo
             n12 = UInt16(saveCallsignHash(call12) >> 10)
         } else {

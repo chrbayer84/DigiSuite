@@ -70,6 +70,35 @@ final class RadioModemSignalTests: XCTestCase {
         XCTAssertTrue(decoded.contains(message), "FT8 decoder produced \(decoded)")
     }
 
+    func testFT8CompoundCallsignMessages() {
+        var hashes = [UInt32: String]()
+
+        // Type-4 CQ: the compound call rides in clear text and teaches its hash.
+        guard let cqPayload = FT8Message.encode("CQ W1/DL4YA") else {
+            XCTFail("Could not encode the compound CQ")
+            return
+        }
+        XCTAssertEqual(FT8Message.decode(cqPayload, hashes: &hashes), "CQ W1/DL4YA")
+
+        // After learning the hash, the hashed form renders the compound call.
+        guard let reportPayload = FT8Message.encode("WA4XYZ <W1/DL4YA> -15") else {
+            XCTFail("Could not encode the hashed compound report")
+            return
+        }
+        XCTAssertEqual(FT8Message.decode(reportPayload, hashes: &hashes), "WA4XYZ <W1/DL4YA> -15")
+
+        // The type-4 reply hashes the DX call and carries ours in clear text.
+        guard let replyPayload = FT8Message.encode("<WA4XYZ> W1/DL4YA") else {
+            XCTFail("Could not encode the type-4 reply")
+            return
+        }
+        XCTAssertEqual(FT8Message.decode(replyPayload, hashes: &hashes), "<WA4XYZ> W1/DL4YA")
+
+        XCTAssertTrue(FT8Message.isStandardCallsign("DL4YA"))
+        XCTAssertFalse(FT8Message.isStandardCallsign("W1/DL4YA"))
+        XCTAssertEqual(FT8Message.baseCallsign(of: "W1/DL4YA"), "DL4YA")
+    }
+
     func testSpectrumAnalyzerFinds1500HzToneAcrossChunkBoundaries() {
         let analyzer = SpectrumAnalyzer(sampleRate: 12_000, transformSize: 256, hopSize: 384)
         let audio = tone(frequency: 1_500, duration: 0.032, amplitude: 0.8)

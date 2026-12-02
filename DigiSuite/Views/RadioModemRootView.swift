@@ -167,8 +167,11 @@ final class RadioModemViewModel: ObservableObject {
 
     var ft8TXMessage: String { ft8Message(for: txMessageNumber) }
 
-    /// The six standard FT8 messages, numbered like WSJT-X's genStdMsgs:
-    /// Tx1 answers a CQ with our grid, Tx2/3 carry our report, Tx4/5/6 close the QSO.
+    /// The six standard FT8 messages, numbered like WSJT-X's genStdMsgs: Tx1 answers a
+    /// CQ with our grid, Tx2/3 carry our report, Tx4/5/6 close the QSO. With a
+    /// nonstandard (compound) own call, genStdMsgs switches to type-4 forms instead:
+    /// Tx1 carries the compound call as clear text (so every station decodes it) and
+    /// teaches its hash; RRR/73 use the base callsign.
     func ft8Message(for number: Int) -> String {
         let my = callsign.trimmingCharacters(in: .whitespaces)
         let myCall = my.isEmpty ? "<MYCALL>" : my
@@ -179,6 +182,20 @@ final class RadioModemViewModel: ObservableObject {
         let dx = dxRaw.isEmpty ? "<DXCALL>" : dxRaw.uppercased()
         let rptRaw = report.trimmingCharacters(in: .whitespaces)
         let rpt = rptRaw.isEmpty ? "-05" : rptRaw
+
+        if !FT8Message.isStandardCallsign(myCall) {
+            let dxBase = FT8Message.baseCallsign(of: dx)
+            let myBase = FT8Message.baseCallsign(of: myCall)
+            switch number {
+            case 1: return "<\(dxBase)> \(myCall)"
+            case 2: return "\(dxBase) <\(myCall)> \(rpt)"
+            case 3: return "\(dxBase) <\(myCall)> R\(rpt)"
+            case 4: return "\(dxBase) \(myBase) RRR"
+            case 5: return "\(dxBase) \(myBase) 73"
+            default: return "CQ \(myCall)"
+            }
+        }
+
         switch number {
         case 1: return "\(dx) \(myCall) \(grid)"
         case 2: return "\(dx) \(myCall) \(rpt)"
@@ -508,7 +525,9 @@ final class RadioModemViewModel: ObservableObject {
                 flushScheduled = true
                 flushLock.unlock()
                 guard shouldScheduleFlush else { return }
-                DispatchQueue.main.async {
+                // Flush at most every 100 ms: a flush per 10 ms chunk kept the UI
+                // thread and the waterfall redraw pipeline saturated.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                     flushLock.lock()
                     let rows = pendingRows
                     let events = pendingEvents
@@ -1207,15 +1226,23 @@ private struct WaterfallCanvas: View {
     var body: some View {
         Canvas { context, size in
             guard !rows.isEmpty else { context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black)); return }
+            // One path per quantized palette bucket (~30 fills per frame) instead of a
+            // fill and a Color allocation per cell, which saturated the render
+            // pipeline and made the waterfall chug after a few minutes.
+            var paths: [Int: Path] = [:]
             let rowHeight = size.height / CGFloat(max(1, rows.count))
             for (rowIndex, row) in rows.enumerated() {
+                let y = CGFloat(rowIndex) * rowHeight
                 let binWidth = size.width / CGFloat(max(1, row.count))
                 for (binIndex, value) in row.enumerated() {
-                    let rgb = WaterfallPalette.color(level: value)
-                    let rect = CGRect(x: CGFloat(binIndex) * binWidth, y: CGFloat(rowIndex) * rowHeight,
+                    let rect = CGRect(x: CGFloat(binIndex) * binWidth, y: y,
                                       width: binWidth + 0.5, height: rowHeight + 0.5)
-                    context.fill(Path(rect), with: .color(Color(.sRGB, red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z), opacity: 1)))
+                    paths[WaterfallPalette.bucketIndex(level: value), default: Path()].addRect(rect)
                 }
+            }
+            for (bucket, path) in paths.sorted(by: { $0.key < $1.key }) {
+                let rgb = WaterfallPalette.bucketColor(bucket)
+                context.fill(path, with: .color(Color(.sRGB, red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z), opacity: 1)))
             }
         }
         .background(.black)
