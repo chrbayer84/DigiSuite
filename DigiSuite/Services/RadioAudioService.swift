@@ -410,7 +410,7 @@ final class RadioAudioCaptureService {
                 break
             }
         })
-        observers.append(center.addObserver(forName: AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
             guard let self, self.running else { return }
             radioAudioEngineQueue.async { [weak self] in
                 self?.restartForConfigurationChange()
