@@ -1121,34 +1121,43 @@ private struct ReceiveTab: View {
     private var textPane: some View {
         VStack(alignment: .leading, spacing: 8) {
             paneTitle("Decoded", detail: model.decodedMessages.isEmpty ? "Waiting for a message" : "\(model.decodedMessages.count) message(s)")
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(model.decodedMessages) { message in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(message.receivedAt.formatted(date: .omitted, time: .standard))
-                                .font(.caption).foregroundStyle(.gray).monospacedDigit()
-                            if let snr = message.snr {
-                                Text("\(snr) dB")
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(model.decodedMessages) { message in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(message.receivedAt.formatted(date: .omitted, time: .standard))
                                     .font(.caption).foregroundStyle(.gray).monospacedDigit()
-                                    .frame(minWidth: 44, alignment: .trailing)
+                                if let snr = message.snr {
+                                    Text("\(snr) dB")
+                                        .font(.caption).foregroundStyle(.gray).monospacedDigit()
+                                        .frame(minWidth: 44, alignment: .trailing)
+                                }
+                                if message.sentByMe {
+                                    Text(message.text)
+                                        .font(.system(.body, design: .monospaced))
+                                        .foregroundStyle(.red)
+                                } else {
+                                    Text(Self.highlighted(message.text, myCall: model.callsign))
+                                        .font(.system(.body, design: .monospaced))
+                                }
                             }
-                            if message.sentByMe {
-                                Text(message.text)
-                                    .font(.system(.body, design: .monospaced))
-                                    .foregroundStyle(.red)
-                            } else {
-                                Text(Self.highlighted(message.text, myCall: model.callsign))
-                                    .font(.system(.body, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if !message.sentByMe { onSelectMessage(message) }
                             }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            if !message.sentByMe { onSelectMessage(message) }
+                            .id(message.id)
                         }
                     }
+                    .padding(10)
                 }
-                .padding(10)
+                .onChange(of: model.decodedMessages.last?.id) { _, lastID in
+                    guard let lastID else { return }
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo(lastID, anchor: .bottom)
+                    }
+                }
             }
             .background(Color.white)
             .clipShape(RoundedRectangle(cornerRadius: 10))
