@@ -1,9 +1,12 @@
 import AVFoundation
 import Combine
 import CoreLocation
+import os
 import PhotosUI
 import SwiftUI
 import UIKit
+
+private let sequenceLog = Logger(subsystem: "com.github.chrbayer84.DigiSuite", category: "sequence")
 
 struct TextOverlayConfig: Equatable {
     var message = ""
@@ -351,6 +354,7 @@ final class RadioModemViewModel: ObservableObject {
         txSequenceActive = true
         txSequenceLastDecode = Date()
         status = .synchronizing
+        sequenceLog.info("sequence armed period=\(ft8TXPeriod.rawValue, privacy: .public) step=\(txSequenceStep)")
         scheduleNextTxTransmission()
     }
 
@@ -421,7 +425,10 @@ final class RadioModemViewModel: ObservableObject {
         let message = ft8TXMessage
         let frequency = ft8TXFrequency
         let rightToneHz: Double? = pttToneEnabled ? pttToneFrequency : nil
-        if listening { pauseReceiveForTransmission() }
+        sequenceLog.info("sequence fire step=\(txSequenceStep) slot=\(Int(boundary))")
+        // Always pause reception for the transmission: a capture left running through
+        // the player's session change comes back wedged (no taps) and eats the cycle.
+        pauseReceiveForTransmission()
         transmitting = true
         status = .receiving(mode: "Transmitting FT8", line: 0, totalLines: 0)
         recordOwnTransmission(message, at: Date(timeIntervalSince1970: boundary))
@@ -434,6 +441,7 @@ final class RadioModemViewModel: ObservableObject {
                     self.cancelTxSequence()
                     self.errorMessage = "Could not encode the FT8 message."
                     self.status = .error("FT8 encode failed")
+                    sequenceLog.warning("sequence encode failed")
                     if !self.listening { self.startReceive() }
                     return
                 }
@@ -449,6 +457,7 @@ final class RadioModemViewModel: ObservableObject {
                                          self.cancelTxSequence()
                                          self.errorMessage = error.localizedDescription
                                          self.status = .error(error.localizedDescription)
+                                         sequenceLog.warning("sequence TX failed: \(error.localizedDescription, privacy: .public)")
                                          if !self.listening { self.startReceive() }
                                      }
                                  })
@@ -470,6 +479,7 @@ final class RadioModemViewModel: ObservableObject {
             rx += 15.0
         }
         let resumeDelay = max(0, rx - 1.8 - now)
+        sequenceLog.info("sequence TX done; resume at rx=\(Int(rx))")
         DispatchQueue.main.asyncAfter(deadline: .now() + resumeDelay) { [weak self] in
             guard let self, self.txSequenceGeneration == generation else { return }
             if !self.listening { self.startReceive() }

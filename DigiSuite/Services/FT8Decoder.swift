@@ -57,6 +57,7 @@ final class FT8Decoder: ReceiveModem {
     }
 
     func reset() -> [ReceiveEvent] {
+        ft8Log.info("decoder reset")
         rawBuffer.removeAll(keepingCapacity: true)
         lastFrame = [Float](repeating: 0, count: fftSize)
         waterfall.removeAll(keepingCapacity: true)
@@ -86,6 +87,7 @@ final class FT8Decoder: ReceiveModem {
             streamStartDate = anchor
         } else if streamStartDate == nil {
             streamStartDate = anchor
+            ft8Log.debug("stream anchored at \(Int(anchor.timeIntervalSince1970))")
         }
 
         let resampled = resampler.process(chunk.samples, sampleRate: inputRate)
@@ -166,8 +168,10 @@ final class FT8Decoder: ReceiveModem {
             let first = blockDates.first ?? now
             nextSlotStart = ceil(first / slotSeconds) * slotSeconds
             haveSlotGrid = true
+            ft8Log.debug("slot grid anchored next=\(Int(nextSlotStart)) first=\(Int(first))")
         } else if now - nextSlotStart >= 2.0 * slotSeconds {
             nextSlotStart = ceil((now - readySpan) / slotSeconds) * slotSeconds
+            ft8Log.warning("slot grid snapped to \(Int(nextSlotStart)) now=\(Int(now))")
         }
 
         var events: [ReceiveEvent] = []
@@ -183,7 +187,10 @@ final class FT8Decoder: ReceiveModem {
         // capture only ~0.2 s after our transmission ends). The window clips to
         // whatever audio exists, so only require that we were receiving before the
         // message itself starts at slotStart + 0.5.
-        guard let first = blockDates.first, first < slotStart + 0.5 else { return [] }
+        guard let first = blockDates.first, first < slotStart + 0.5 else {
+            ft8Log.warning("slot \(Int(slotStart)) skipped: audio starts at \(Int(blockDates.first?.timeIntervalSince1970 ?? -1))")
+            return []
+        }
         let startTime = slotStart - 1.6
         let endTime = slotStart + slotSeconds - 1.0
         var i0 = 0

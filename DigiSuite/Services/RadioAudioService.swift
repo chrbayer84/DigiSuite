@@ -273,13 +273,16 @@ final class RadioAudioCaptureService {
     }
 
     /// Restarts capture after the tap goes silent without an interruption notice,
-    /// e.g. when the engine is stopped by transient system audio activity.
+    /// e.g. when the input is left wedged (running, but delivering no audio) by the
+    /// session churn around a transmission. Taps arrive every ~20 ms when healthy, so
+    /// 1.5 s of silence is conclusive; catching it inside the 2 s silence-bridging
+    /// window keeps the reply cycle's slot timing intact without a re-anchor.
     private func checkEngineWatchdog() {
         guard running, !interrupted else { return }
         let now = Date()
         guard now.timeIntervalSince(lastWatchdogAt) >= 1.0 else { return }
         lastWatchdogAt = now
-        guard now.timeIntervalSince(lastTapDate) > 5.0 else { return }
+        guard now.timeIntervalSince(lastTapDate) > 1.5 else { return }
         radioAudioLog.warning("no audio for \(Int(now.timeIntervalSince(self.lastTapDate))) s; restarting capture")
         resumeAfterInterruption()
     }
@@ -290,7 +293,7 @@ final class RadioAudioCaptureService {
             guard let self, self.running else { return }
             let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             let reason = raw.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
-            radioAudioLog.info("route change reason=\(String(describing: reason), privacy: .public)")
+            radioAudioLog.info("route change raw=\(raw ?? 999)")
             // Only stop when the input actually went away. Benign changes (the session
             // settling after activation, a category change, a cable being detected) used
             // to end reception immediately on a device, which looked like "decoding
