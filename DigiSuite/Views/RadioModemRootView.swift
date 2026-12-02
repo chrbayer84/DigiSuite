@@ -118,6 +118,7 @@ final class RadioModemViewModel: ObservableObject {
     @Published var liveImage: UIImage?
     @Published private(set) var pictureOffsetHz = 0
     @Published var waterfallRows: [[Float]] = []
+    @Published private(set) var lastWaterfallRowAt: Date?
     @Published var decodedMessages: [DecodedText] = []
     @Published var inputName = "No input"
     @Published var inputIcon = "mic.fill"
@@ -537,6 +538,9 @@ final class RadioModemViewModel: ObservableObject {
                     flushLock.unlock()
                     for row in rows {
                         self.waterfallRows.insert(row.decibels, at: 0)
+                    }
+                    if !rows.isEmpty {
+                        self.lastWaterfallRowAt = Date()
                     }
                     if self.waterfallRows.count > 180 {
                         self.waterfallRows.removeLast(self.waterfallRows.count - 180)
@@ -1021,6 +1025,12 @@ private struct ReceiveTab: View {
                         Text(levelText)
                             .font(.caption2).monospacedDigit().lineLimit(1)
                             .foregroundStyle(levelColor)
+                    }
+                    if model.listening, let lastRows = model.lastWaterfallRowAt,
+                       let lag = Optional(Date().timeIntervalSince(lastRows)), lag > 2 {
+                        Text("waterfall stalled \(Int(lag)) s")
+                            .font(.caption2).lineLimit(1)
+                            .foregroundStyle(.red)
                     }
                     Button {
                         showLevelHelp = true

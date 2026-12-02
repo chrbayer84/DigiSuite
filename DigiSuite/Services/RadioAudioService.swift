@@ -1,5 +1,8 @@
 import AVFoundation
 import Foundation
+import os
+
+private let radioAudioLog = Logger(subsystem: "com.github.chrbayer84.DigiSuite", category: "audio")
 
 /// Single serial queue for all audio-session and engine start/stop work, so a
 /// receive teardown never races a transmit startup for the shared session.
@@ -183,9 +186,7 @@ final class RadioAudioCaptureService {
         }
         inputRate = format.sampleRate
         levelPeak = 0
-        #if DEBUG
-        print("[DigiSuite] input route=\(session.currentRoute.inputs.first?.portName ?? "?") rate=\(format.sampleRate) ch=\(format.channelCount) interleaved=\(format.isInterleaved) common=\(format.commonFormat.rawValue)")
-        #endif
+        radioAudioLog.info("input route=\(session.currentRoute.inputs.first?.portName ?? "?", privacy: .public) rate=\(format.sampleRate) ch=\(format.channelCount) interleaved=\(format.isInterleaved) common=\(format.commonFormat.rawValue)")
         ring.clear()
         resampler.reset(sourceRate: inputRate)
         totalOutputSamples = 0
@@ -240,17 +241,13 @@ final class RadioAudioCaptureService {
                     // Audio was overwritten while the drain was stalled. Insert silence for
                     // the lost span so downstream slot timing stays anchored to wall-clock.
                     input.insert(contentsOf: [Float](repeating: 0, count: drained.lost), at: 0)
-                    #if DEBUG
-                    print("[DigiSuite] buffer overflow: ~\(Int(lostSeconds * 1000)) ms of audio lost, silence inserted")
-                    #endif
+                    radioAudioLog.warning("buffer overflow: ~\(Int(lostSeconds * 1000)) ms of audio lost, silence inserted")
                 } else {
                     // A stall this long cannot be bridged by feeding the lost span through
                     // the pipeline as silence: that just multiplies the backlog. Drop it and
                     // re-anchor; the FT8 decoder detects the jump and clears its history.
                     streamStartDate = Date().addingTimeInterval(-Double(totalOutputSamples) / 12_000)
-                    #if DEBUG
-                    print("[DigiSuite] buffer overflow: ~\(Int(lostSeconds * 1000)) ms of audio lost, stream re-anchored")
-                    #endif
+                    radioAudioLog.warning("buffer overflow: ~\(Int(lostSeconds * 1000)) ms of audio lost, stream re-anchored")
                 }
             }
             var peak: Float = 0
@@ -283,9 +280,7 @@ final class RadioAudioCaptureService {
         guard now.timeIntervalSince(lastWatchdogAt) >= 1.0 else { return }
         lastWatchdogAt = now
         guard now.timeIntervalSince(lastTapDate) > 5.0 else { return }
-        #if DEBUG
-        print("[DigiSuite] no audio for \(Int(now.timeIntervalSince(lastTapDate))) s; restarting capture")
-        #endif
+        radioAudioLog.warning("no audio for \(Int(now.timeIntervalSince(lastTapDate))) s; restarting capture")
         resumeAfterInterruption()
     }
 
@@ -295,9 +290,7 @@ final class RadioAudioCaptureService {
             guard let self, self.running else { return }
             let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             let reason = raw.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
-            #if DEBUG
-            print("[DigiSuite] route change reason=\(String(describing: reason))")
-            #endif
+            radioAudioLog.info("route change reason=\(String(describing: reason), privacy: .public)")
             // Only stop when the input actually went away. Benign changes (the session
             // settling after activation, a category change, a cable being detected) used
             // to end reception immediately on a device, which looked like "decoding
@@ -314,16 +307,12 @@ final class RadioAudioCaptureService {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             switch type {
             case .began:
-                #if DEBUG
-                print("[DigiSuite] audio interruption began")
-                #endif
+                radioAudioLog.warning("audio interruption began")
                 self.interrupted = true
             case .ended:
-                #if DEBUG
                 let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
                 let options = rawOptions.flatMap { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
-                print("[DigiSuite] audio interruption ended shouldResume=\(options.contains(.shouldResume))")
-                #endif
+                radioAudioLog.info("audio interruption ended shouldResume=\(options.contains(.shouldResume))")
                 self.processingQueue.async {
                     self.resumeAfterInterruption()
                 }
@@ -357,11 +346,9 @@ final class RadioAudioCaptureService {
             if !engine.isRunning {
                 try engine.start()
             }
-            #if DEBUG
             if gap > 0.05 {
-                print(String(format: "[DigiSuite] capture resumed after %.1f s gap", gap))
+                radioAudioLog.info("capture resumed after \(String(format: "%.1f", gap), privacy: .public) s gap")
             }
-            #endif
         } catch {
             stop()
             onError?("Audio was interrupted and could not resume. Start reception again.")

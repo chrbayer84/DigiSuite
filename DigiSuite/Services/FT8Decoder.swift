@@ -1,5 +1,8 @@
 import Accelerate
 import Foundation
+import os
+
+private let ft8Log = Logger(subsystem: "com.github.chrbayer84.DigiSuite", category: "ft8")
 
 /// FT8 receive modem. Ports GridTracker2's ft8_lib (monitor.c, decode.c, ldpc.c)
 /// using a 2x time- and frequency-oversampled waterfall so real (non-bin-aligned)
@@ -70,9 +73,7 @@ final class FT8Decoder: ReceiveModem {
         if let existing = streamStartDate, abs(anchor.timeIntervalSince(existing)) > 0.5 {
             // The stream jumped (capture re-anchored after a long interruption). Slot
             // windows must line up with UTC, so drop the stale history and re-anchor.
-            #if DEBUG
-            print("[DigiSuite FT8] stream re-anchored after \(Int(anchor.timeIntervalSince(existing) * 1000)) ms jump")
-            #endif
+            ft8Log.warning("stream re-anchored after \(Int(anchor.timeIntervalSince(existing) * 1000)) ms jump")
             rawBuffer.removeAll(keepingCapacity: true)
             lastFrame = [Float](repeating: 0, count: fftSize)
             waterfall.removeAll(keepingCapacity: true)
@@ -168,12 +169,9 @@ final class FT8Decoder: ReceiveModem {
         let windowBlocks = i1 - i0
 
         var events: [ReceiveEvent] = []
-        #if DEBUG
         var peakDB: Float = -120
         var floorDB: Float = -120
-        #endif
         if windowBlocks >= symbolsPerMessage {
-            #if DEBUG
             // Strongest tone vs. median noise across the slot, in the FT8 audio band.
             // Real signals should show a large peak-floor gap; a gap of only a few dB
             // means the captured audio held nothing decodable.
@@ -188,7 +186,6 @@ final class FT8Decoder: ReceiveModem {
                     if value > peakDB { peakDB = value }
                 }
             }
-            #endif
             for (text, snr) in decodeWindow(startBlock: startBlock, blockCount: windowBlocks) {
                 events.append(.decodedText(DecodedText(mode: .ft8,
                                                        receivedAt: Date(timeIntervalSince1970: slotStart),
@@ -196,9 +193,7 @@ final class FT8Decoder: ReceiveModem {
             }
         }
         trimBlocks(before: slotStart - 2.0)
-        #if DEBUG
-        print("[DigiSuite FT8] slot \(Int(slotStart)) blocks=\(windowBlocks) decoded=\(events.count) peak=\(Int(peakDB))dB floor=\(Int(floorDB))dB")
-        #endif
+        ft8Log.info("slot \(Int(slotStart)) blocks=\(windowBlocks) decoded=\(events.count) peak=\(Int(peakDB))dB floor=\(Int(floorDB))dB")
         return events
     }
 
@@ -212,12 +207,10 @@ final class FT8Decoder: ReceiveModem {
 
     private func decodeWindow(startBlock: Int, blockCount: Int) -> [(text: String, snr: Int?)] {
         let candidates = findCandidates(startBlock: startBlock, blockCount: blockCount)
-        #if DEBUG
         if !candidates.isEmpty {
             let desc = candidates.prefix(3).map { "t\($0.timeOffset)/s\($0.timeSub)/f\($0.freqOffset)/\($0.freqSub)/\(Int($0.score))" }.joined(separator: " ")
-            print("[DigiSuite FT8] candidates: \(desc)")
+            ft8Log.debug("candidates: \(desc, privacy: .public)")
         }
-        #endif
         var noise: Float?
         var results: [(text: String, snr: Int?)] = []
         var seen: Set<String> = []
