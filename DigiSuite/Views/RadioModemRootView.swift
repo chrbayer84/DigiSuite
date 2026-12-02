@@ -1334,7 +1334,7 @@ private struct StationSetupSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") { model.stationSetupCancelled() }
                 }
-                ToolbarItem(placement: .confirmation) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { model.stationSetupSaved() }
                 }
             }
