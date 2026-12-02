@@ -280,7 +280,7 @@ final class RadioAudioCaptureService {
         guard now.timeIntervalSince(lastWatchdogAt) >= 1.0 else { return }
         lastWatchdogAt = now
         guard now.timeIntervalSince(lastTapDate) > 5.0 else { return }
-        radioAudioLog.warning("no audio for \(Int(now.timeIntervalSince(lastTapDate))) s; restarting capture")
+        radioAudioLog.warning("no audio for \(Int(now.timeIntervalSince(self.lastTapDate))) s; restarting capture")
         resumeAfterInterruption()
     }
 
