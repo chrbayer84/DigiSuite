@@ -168,10 +168,10 @@ final class FT8Decoder: ReceiveModem {
             let first = blockDates.first ?? now
             nextSlotStart = ceil(first / slotSeconds) * slotSeconds
             haveSlotGrid = true
-            ft8Log.debug("slot grid anchored next=\(Int(nextSlotStart)) first=\(Int(first))")
+            ft8Log.debug("slot grid anchored next=\(Int(self.nextSlotStart)) first=\(Int(first))")
         } else if now - nextSlotStart >= 2.0 * slotSeconds {
             nextSlotStart = ceil((now - readySpan) / slotSeconds) * slotSeconds
-            ft8Log.warning("slot grid snapped to \(Int(nextSlotStart)) now=\(Int(now))")
+            ft8Log.warning("slot grid snapped to \(Int(self.nextSlotStart)) now=\(Int(now))")
         }
 
         var events: [ReceiveEvent] = []
