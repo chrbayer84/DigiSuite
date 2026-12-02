@@ -6,18 +6,23 @@ final class SpectrumAnalyzer {
     let sampleRate: Double
     let transformSize: Int
     let hopSize: Int
+    let hopsPerLine: Int
     private let window: [Float]
     private let cosine: [[Float]]
     private let sine: [[Float]]
     private var pending: [Float] = []
     private var nextStart = 0
     private var absoluteSamples: Int64 = 0
+    private var averagedLevels: [Float]?
+    private var averagedHops = 0
 
-    init(sampleRate: Double = 12_000, transformSize: Int = 256, hopSize: Int = 384) {
+    init(sampleRate: Double = 12_000, transformSize: Int = 256, hopSize: Int = 768, hopsPerLine: Int = 4) {
         precondition(transformSize > 0 && transformSize.nonzeroBitCount == 1)
+        precondition(hopsPerLine > 0)
         self.sampleRate = sampleRate
         self.transformSize = transformSize
         self.hopSize = max(transformSize, hopSize)
+        self.hopsPerLine = hopsPerLine
         window = (0..<transformSize).map {
             Float(0.5 - 0.5 * cos(2 * .pi * (Double($0) + 0.5) / Double(transformSize)))
         }
@@ -33,6 +38,8 @@ final class SpectrumAnalyzer {
         pending.removeAll(keepingCapacity: true)
         nextStart = 0
         absoluteSamples = 0
+        averagedLevels = nil
+        averagedHops = 0
     }
 
     func append(_ samples: [Float]) -> [SpectrumRow] {
@@ -55,8 +62,22 @@ final class SpectrumAnalyzer {
                 let power = (real * real + imaginary * imaginary) / norm
                 levels[k] = max(-120, 10 * log10(max(power, 1e-12)))
             }
-            let samplesAt = max(0, absoluteSamples - Int64(pending.count) + Int64(frameStart + transformSize))
-            rows.append(SpectrumRow(decibels: levels, sampleTime: Double(samplesAt) / sampleRate))
+            // Average hopsPerLine hop spectra into one display line, like WSJT-X's
+            // waterfall averaging (plotter.cpp m_waterfallAvg): ~4 lines per second
+            // instead of ~31, so publishing and redrawing stay cheap and one screen
+            // of rows covers the better part of a minute.
+            if averagedLevels == nil { averagedLevels = [Float](repeating: 0, count: levels.count) }
+            for k in 0..<levels.count {
+                averagedLevels?[k] += levels[k]
+            }
+            averagedHops += 1
+            if averagedHops >= hopsPerLine {
+                let samplesAt = max(0, absoluteSamples - Int64(pending.count) + Int64(frameStart + transformSize))
+                let mean = (averagedLevels ?? []).map { $0 / Float(hopsPerLine) }
+                rows.append(SpectrumRow(decibels: mean, sampleTime: Double(samplesAt) / sampleRate))
+                averagedLevels = nil
+                averagedHops = 0
+            }
             nextStart += hopSize
         }
         if nextStart > 0 {

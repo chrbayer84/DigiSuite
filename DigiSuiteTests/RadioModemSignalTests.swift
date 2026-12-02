@@ -99,9 +99,9 @@ final class RadioModemSignalTests: XCTestCase {
         XCTAssertEqual(FT8Message.baseCallsign(of: "W1/DL4YA"), "DL4YA")
     }
 
-    func testSpectrumAnalyzerFinds1500HzToneAcrossChunkBoundaries() {
-        let analyzer = SpectrumAnalyzer(sampleRate: 12_000, transformSize: 256, hopSize: 384)
-        let audio = tone(frequency: 1_500, duration: 0.032, amplitude: 0.8)
+    func testSpectrumAnalyzerAveragesHopsIntoDisplayLines() {
+        let analyzer = SpectrumAnalyzer(sampleRate: 12_000, transformSize: 256, hopSize: 768, hopsPerLine: 4)
+        let audio = tone(frequency: 1_500, duration: 0.3, amplitude: 0.8)
         XCTAssertTrue(analyzer.append(Array(audio.prefix(100))).isEmpty)
         let rows = analyzer.append(Array(audio.dropFirst(100)))
         XCTAssertEqual(rows.count, 1)
