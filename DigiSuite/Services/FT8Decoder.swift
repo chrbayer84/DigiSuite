@@ -60,8 +60,21 @@ final class FT8Decoder: ReceiveModem {
         guard chunk.sampleRate == inputRate else {
             return [.status(.error("FT8 decoder requires 12 kHz mono audio."))]
         }
-        if streamStartDate == nil {
-            streamStartDate = chunk.startDate.addingTimeInterval(-Double(chunk.startSample) / inputRate)
+        let anchor = chunk.startDate.addingTimeInterval(-Double(chunk.startSample) / inputRate)
+        if let existing = streamStartDate, abs(anchor.timeIntervalSince(existing)) > 0.5 {
+            // The stream jumped (capture re-anchored after a long interruption). Slot
+            // windows must line up with UTC, so drop the stale history and re-anchor.
+            #if DEBUG
+            print("[DigiSuite FT8] stream re-anchored after \(Int(anchor.timeIntervalSince(existing) * 1000)) ms jump")
+            #endif
+            rawBuffer.removeAll(keepingCapacity: true)
+            lastFrame = [Float](repeating: 0, count: fftSize)
+            waterfall.removeAll(keepingCapacity: true)
+            blockDates.removeAll(keepingCapacity: true)
+            storedStart = 0
+            streamStartDate = anchor
+        } else if streamStartDate == nil {
+            streamStartDate = anchor
         }
 
         let resampled = resampler.process(chunk.samples, sampleRate: inputRate)

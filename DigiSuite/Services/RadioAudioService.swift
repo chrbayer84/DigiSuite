@@ -11,6 +11,7 @@ private final class FloatSampleRing {
     private var readIndex = 0
     private var writeIndex = 0
     private var count = 0
+    private var overflow = 0
 
     init(capacity: Int) { storage = [Float](repeating: 0, count: capacity) }
 
@@ -19,13 +20,19 @@ private final class FloatSampleRing {
         for offset in 0..<incoming {
             storage[writeIndex] = source[offset]
             writeIndex = (writeIndex + 1) % storage.count
-            if count == storage.count { readIndex = (readIndex + 1) % storage.count }
-            else { count += 1 }
+            if count == storage.count {
+                readIndex = (readIndex + 1) % storage.count
+                overflow += 1
+            } else {
+                count += 1
+            }
         }
         lock.unlock()
     }
 
-    func drain(maximum: Int) -> [Float] {
+    /// Drains up to `maximum` samples, reporting how many older samples were
+    /// overwritten by writes since the last drain (0 when nothing was lost).
+    func drain(maximum: Int) -> (samples: [Float], lost: Int) {
         lock.lock()
         let amount = min(maximum, count)
         var result = [Float](repeating: 0, count: amount)
@@ -34,8 +41,10 @@ private final class FloatSampleRing {
             readIndex = (readIndex + 1) % storage.count
         }
         count -= amount
+        let lost = overflow
+        overflow = 0
         lock.unlock()
-        return result
+        return (result, lost)
     }
 
     func clear() {
@@ -43,6 +52,7 @@ private final class FloatSampleRing {
         readIndex = 0
         writeIndex = 0
         count = 0
+        overflow = 0
         lock.unlock()
     }
 }
@@ -116,7 +126,7 @@ final class StreamingAudioResampler {
 
 final class RadioAudioCaptureService {
     private let engine = AVAudioEngine()
-    private let ring = FloatSampleRing(capacity: 96_000)
+    private let ring = FloatSampleRing(capacity: 480_000)
     private let processingQueue = DispatchQueue(label: "radio.audio.capture", qos: .userInitiated)
     private var drainTimer: DispatchSourceTimer?
     private var resampler = StreamingAudioResampler()
@@ -125,6 +135,9 @@ final class RadioAudioCaptureService {
     private var totalOutputSamples: Int64 = 0
     private var streamStartDate = Date()
     private var running = false
+    private var interrupted = false
+    private var lastTapDate = Date()
+    private var lastWatchdogAt = Date.distantPast
     private var observers: [NSObjectProtocol] = []
     private var levelPeak: Float = 0
     private var lastLevelAt = Date.distantPast
@@ -177,8 +190,12 @@ final class RadioAudioCaptureService {
         resampler.reset(sourceRate: inputRate)
         totalOutputSamples = 0
         streamStartDate = Date()
+        interrupted = false
+        lastTapDate = Date()
+        lastWatchdogAt = .distantPast
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self, let channels = buffer.floatChannelData else { return }
+            self.lastTapDate = Date()
             self.ring.write(channels[0], count: Int(buffer.frameLength))
         }
         engine.prepare()
@@ -213,8 +230,18 @@ final class RadioAudioCaptureService {
         timer.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(2))
         timer.setEventHandler { [weak self] in
             guard let self, self.running else { return }
-            let input = self.ring.drain(maximum: 4096)
-            guard !input.isEmpty else { return }
+            self.checkEngineWatchdog()
+            let drained = self.ring.drain(maximum: 4096)
+            guard !drained.samples.isEmpty || drained.lost > 0 else { return }
+            var input = drained.samples
+            if drained.lost > 0 {
+                // Audio was overwritten while the drain was stalled. Insert silence for
+                // the lost span so downstream slot timing stays anchored to wall-clock.
+                input.insert(contentsOf: [Float](repeating: 0, count: drained.lost), at: 0)
+                #if DEBUG
+                print("[DigiSuite] buffer overflow: ~\(Int(Double(drained.lost) / self.inputRate * 1000)) ms of audio lost, silence inserted")
+                #endif
+            }
             var peak: Float = 0
             for value in input {
                 let magnitude = abs(value)
@@ -235,6 +262,20 @@ final class RadioAudioCaptureService {
         }
         drainTimer = timer
         timer.resume()
+    }
+
+    /// Restarts capture after the tap goes silent without an interruption notice,
+    /// e.g. when the engine is stopped by transient system audio activity.
+    private func checkEngineWatchdog() {
+        guard running, !interrupted else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastWatchdogAt) >= 1.0 else { return }
+        lastWatchdogAt = now
+        guard now.timeIntervalSince(lastTapDate) > 5.0 else { return }
+        #if DEBUG
+        print("[DigiSuite] no audio for \(Int(now.timeIntervalSince(lastTapDate))) s; restarting capture")
+        #endif
+        resumeAfterInterruption()
     }
 
     private func observeSessionChanges() {
@@ -259,12 +300,53 @@ final class RadioAudioCaptureService {
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] notification in
             guard let self, self.running,
                   let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
-            self.processingQueue.async {
-                self.stop()
-                self.onError?("Audio was interrupted. Start reception again when the interruption ends.")
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            switch type {
+            case .began:
+                #if DEBUG
+                print("[DigiSuite] audio interruption began")
+                #endif
+                self.interrupted = true
+            case .ended:
+                #if DEBUG
+                let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+                let options = rawOptions.flatMap { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
+                print("[DigiSuite] audio interruption ended shouldResume=\(options.contains(.shouldResume))")
+                #endif
+                self.processingQueue.async {
+                    self.resumeAfterInterruption()
+                }
+            @unknown default:
+                break
             }
         })
+    }
+
+    /// Reclaims the audio session after an interruption. Short gaps are bridged with
+    /// silence so slot timing stays anchored to wall-clock; long gaps re-anchor the
+    /// stream start instead (the FT8 decoder detects the jump and clears its history).
+    private func resumeAfterInterruption() {
+        guard running else { return }
+        let gap = Date().timeIntervalSince(lastTapDate)
+        interrupted = false
+        do {
+            if gap > 0.05 && gap <= 2.0 {
+                let silence = [Float](repeating: 0, count: Int((gap * inputRate).rounded()))
+                ring.write(silence, count: silence.count)
+            } else if gap > 2.0 {
+                streamStartDate = Date().addingTimeInterval(-Double(totalOutputSamples) / 12_000)
+            }
+            try AVAudioSession.sharedInstance().setActive(true)
+            if !engine.isRunning { try engine.start() }
+            #if DEBUG
+            if gap > 0.05 {
+                print(String(format: "[DigiSuite] capture resumed after %.1f s gap", gap))
+            }
+            #endif
+        } catch {
+            stop()
+            onError?("Audio was interrupted and could not resume. Start reception again.")
+        }
     }
 }
 
