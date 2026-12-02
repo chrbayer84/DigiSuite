@@ -100,7 +100,7 @@ final class RadioModemViewModel: ObservableObject {
     @Published var status: ModemStatus = .idle
     @Published var listening = false
     @Published var transmitting = false
-    @Published var selectedMode: RadioModeID = .robot36 {
+    @Published var selectedMode: RadioModeID = .ft8 {
         didSet {
             guard oldValue != selectedMode else { return }
             // Swap the pipeline decoder so a mode change made while listening takes
@@ -120,6 +120,7 @@ final class RadioModemViewModel: ObservableObject {
     @Published var waterfallRows: [[Float]] = []
     @Published var decodedMessages: [DecodedText] = []
     @Published var inputName = "No input"
+    @Published var inputIcon = "mic.fill"
     @Published var inputLevelDBFS: Double = -120
     @Published var errorMessage: String?
     @Published var pttToneEnabled: Bool = UserDefaults.standard.bool(forKey: "pttToneEnabled") {
@@ -172,7 +173,8 @@ final class RadioModemViewModel: ObservableObject {
         let my = callsign.trimmingCharacters(in: .whitespaces)
         let myCall = my.isEmpty ? "<MYCALL>" : my
         let gridRaw = gridsquare.trimmingCharacters(in: .whitespaces)
-        let grid = gridRaw.isEmpty ? "<MYGRID>" : gridRaw
+        // FT8 messages carry the 4-character grid, like WSJT-X's my_grid().left(4).
+        let grid = gridRaw.isEmpty ? "<MYGRID>" : String(gridRaw.prefix(4))
         let dxRaw = dxCallsign.trimmingCharacters(in: .whitespaces)
         let dx = dxRaw.isEmpty ? "<DXCALL>" : dxRaw.uppercased()
         let rptRaw = report.trimmingCharacters(in: .whitespaces)
@@ -518,6 +520,14 @@ final class RadioModemViewModel: ObservableObject {
         AVAudioSession.sharedInstance().currentRoute.inputs.first?.portName ?? "No input selected"
     }
 
+    private static var activeInputIcon: String {
+        switch AVAudioSession.sharedInstance().currentRoute.inputs.first?.portType {
+        case .headphones: return "headphones"
+        case .usbAudio: return "cable.connector"
+        default: return "mic.fill"
+        }
+    }
+
     func startReceive() {
         guard !listening else { return }
         guard selectedMode.supportsReceive else { return }
@@ -538,8 +548,9 @@ final class RadioModemViewModel: ObservableObject {
                         guard let self else { return }
                         switch result {
                         case .success:
-                            let rate = Int(self.capture.inputSampleRate)
-                            self.inputName = rate > 0 ? "\(Self.activeInputName) · \(rate) Hz" : Self.activeInputName
+                            let rate = self.capture.inputSampleRate
+                            self.inputName = rate > 0 ? "\(Int((rate / 1000).rounded())) kHz" : Self.activeInputName
+                            self.inputIcon = Self.activeInputIcon
                             self.listening = true
                             self.status = .listening
                         case .failure(let error):
@@ -970,7 +981,7 @@ private struct ReceiveTab: View {
                     .buttonStyle(.borderless)
                     .accessibilityLabel("Audio level guidance")
                     Spacer()
-                    Label(model.inputName, systemImage: "mic.fill")
+                    Label(model.inputName, systemImage: model.inputIcon)
                         .font(.caption2).lineLimit(1).foregroundStyle(.secondary)
                 }
                 GeometryReader { geometry in
@@ -1113,7 +1124,8 @@ private struct ReceiveTab: View {
         case .idle: return "Idle"
         case .listening: return "Listening for \(model.selectedMode.title)"
         case .synchronizing: return "Synchronizing"
-        case .receiving(let mode, let line, let total): return "\(mode) · line \(line)/\(total)"
+        case .receiving(let mode, let line, let total):
+            return total > 0 ? "\(mode) · line \(line)/\(total)" : mode
         case .complete(let text): return text
         case .error(let text): return text
         }
