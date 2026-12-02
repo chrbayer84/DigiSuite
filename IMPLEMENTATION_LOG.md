@@ -295,21 +295,41 @@ so the same failure mode is recognized instantly if it reappears.
     semantics (addressee by base call or "DE", partner by call/base — a no-op for
     plain calls, correct for compound forms later).
 
+20. **Tap-scheduled GCD passes starved too: all capture processing moved INTO the
+    tap callback.** The tap-driven-pass build lost audio within *seconds* of every
+    capture start (the field log's header also revealed a Debug/-Onone build):
+    the per-tap `processingQueue.async` passes were serviced at 200-1400 ms
+    intervals, the 10 s ring filled immediately, and the loss trigger began
+    restart-looping (its cap was defeated by the reset-on-any-decode). The fix is
+    to make the real-time callback own the audio path: the tap drains and processes
+    its delivery immediately — the FIR resample of 1024 frames costs ~tens of µs
+    against a ~21 ms render budget — so the ring is only an interruption bridge and
+    overflow losses are structurally impossible. No GCD timer or worker is in the
+    audio path anymore; the 500 ms timer watches only tap staleness. Cross-thread
+    state is explicit: resampler/counters are tap-confined; suppression, pending
+    input format (config-change recovery), and re-anchor requests go through a
+    small state lock the tap applies; interruption silence still rides the ring's
+    own lock. Second consequence of the same log: the decode side fell tens of
+    seconds behind (chunks queued faster than the pipeline consumed them),
+    lagging the waterfall hopelessly — the tap now also gates emission on decode
+    progress (`noteDecodeProgress`): when the consumer is more than ~2 s behind,
+    fresh audio is dropped (clock keeps advancing) so latency stays bounded; the
+    FT8 decoder's jump-reanchor handles the resumption. The restart machinery
+    gained a 30 s cooldown and only re-arms its attempt budget after the input
+    demonstrably holds up for 60 s after a restart.
+
 ## Open issues
 
-- **Field verification pending** for this round (tap-driven drain, direct decode
-  event delivery, loss-health auto-restart, FT8ReplyDecision): needs a live
-  multi-slot reply cycle plus a long RX soak. With suppression, the `audio`
-  category should show NO `input route=` lines at all during a QSO (the engine
-  never restarts mid-cycle), and `ft8` slots should stay wall-clock aligned through
-  and after every transmission (slot numbers matching UTC, floor around -85 dB
-  after TX as before). The drain should show NO `buffer overflow` lines at all
-  (tap-paced passes cannot fall behind); if starvation recurs anyway, expect
-  `capture starved: N s of audio lost recently` in `audio` followed by an
-  automatic restart with `logSessionState`'s mode/category/input record — send
-  those lines. The RRR -> 73 advance is unit-tested
-  (`testFT8ReplyDecisionStandardExchange`); watch one live exchange to confirm the
-  decode event now beats the next fire.
+- **Field verification pending** for this round (tap-resident processing, decode
+  latency gate, restart cooldown/cap fix, FT8ReplyDecision): needs a live
+  multi-slot reply cycle plus a long RX soak — **in Release**; the last incident
+  log's dylib header showed a Debug build, whose -Onone decode cost is exactly
+  what overwhelmed the decode side and made every earlier timer/starvation problem
+  worse. Expect NO `buffer overflow` lines at all now (the tap drains its own
+  delivery; the ring cannot fill), no `capture starved` triggers, and a waterfall
+  at most ~2 s behind whatever the decode side can keep up with. The RRR -> 73
+  advance is unit-tested (`testFT8ReplyDecisionStandardExchange`); watch one live
+  exchange to confirm the decode event beats the next fire.
 - **Residual unexplained starvation**: in the incident log the drain tick ran ~285 ms
   apart for ~60 s (losses growing ~200 ms per tick) with no code-level owner on the
   drain queue. The churn fix removes the observed trigger (the degraded input), and

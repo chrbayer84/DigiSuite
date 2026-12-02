@@ -175,6 +175,7 @@ final class RadioModemViewModel: ObservableObject {
     /// Automatic restarts after the degraded-input watchdog fired; capped and reset
     /// by the first decode that proves the input recovered.
     private var degradedInputRestarts = 0
+    private var lastDegradedRestartAt = Date.distantPast
 
     var ft8TXMessage: String { ft8Message(for: txMessageNumber) }
 
@@ -523,6 +524,7 @@ final class RadioModemViewModel: ObservableObject {
             guard let self else { return }
             decodeQueue.async {
                 let output = pipeline.process(chunk)
+                self.capture.noteDecodeProgress(chunk.startDate)
                 // Decodes drive the auto-sequence's slot decisions: deliver them
                 // straight to the main queue (queue semantics). They previously rode
                 // the UI flush's asyncAfter timer, which on device ran tens of
@@ -717,7 +719,12 @@ final class RadioModemViewModel: ObservableObject {
     /// resets as soon as a real decode proves the input recovered.
     private func restartCaptureForDegradedInput(reason: String) {
         guard listening, !transmitting else { return }
+        // Cooldown: give a restart time to prove itself before trusting another
+        // trigger (the loss accumulator resets at start, so a re-trigger this soon
+        // means the restart itself has not settled).
+        guard Date().timeIntervalSince(lastDegradedRestartAt) > 30 else { return }
         degradedInputRestarts += 1
+        lastDegradedRestartAt = Date()
         guard degradedInputRestarts <= 3 else {
             sequenceLog.error("input still degraded after \(self.degradedInputRestarts - 1) restarts; giving up")
             return
@@ -893,8 +900,12 @@ final class RadioModemViewModel: ObservableObject {
             case .decodedText(let message):
                 decodedMessages.append(message)
                 history.add(.text(message))
-                // Any decode proves the input carries real signals again.
-                degradedInputRestarts = 0
+                // A decode proves the input carries real signals again — but only
+                // trust it to re-arm the auto-restart budget once the input has
+                // demonstrably held up for a minute after a degraded-input restart.
+                if Date().timeIntervalSince(lastDegradedRestartAt) > 60 {
+                    degradedInputRestarts = 0
+                }
                 if txSequenceActive, message.mode == .ft8 {
                     // WSJT-X's watchdog: activity keeps the auto-sequence alive.
                     txSequenceLastDecode = Date()
