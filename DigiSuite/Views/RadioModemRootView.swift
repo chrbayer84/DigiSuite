@@ -211,6 +211,16 @@ final class RadioModemViewModel: ObservableObject {
         selectedTab = index
     }
 
+    /// True when the operator's station identity is incomplete: FT8 replies need the
+    /// callsign and at least a 4-character grid square.
+    var needsStationIdentity: Bool {
+        callsign.trimmingCharacters(in: .whitespaces).isEmpty
+            || gridsquare.trimmingCharacters(in: .whitespaces).count < 4
+    }
+
+    @Published var stationSetupPresented = false
+    private var pendingReply: DecodedText?
+
     /// Tapping a decoded message arms a WSJT-X-style auto-sequence: the app stays on
     /// the RX pane, transmits the reply in the next matching (opposite-parity) slot,
     /// returns to receive for the following period, and advances through the
@@ -218,6 +228,13 @@ final class RadioModemViewModel: ObservableObject {
     /// changes run without animation so the pane does not visibly reflow.
     func prepareReply(to message: DecodedText) {
         guard selectedMode == .ft8 else { return }
+        if needsStationIdentity {
+            // Without our callsign and grid no reply can be formed; collect the
+            // station identity first and arm the reply once it is complete.
+            pendingReply = message
+            stationSetupPresented = true
+            return
+        }
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -229,6 +246,21 @@ final class RadioModemViewModel: ObservableObject {
             ft8ProcessMessage(message, tapped: true)
         }
         beginTxSequence()
+    }
+
+    /// The station-identity sheet was confirmed: arm the reply the user attempted.
+    func stationSetupSaved() {
+        stationSetupPresented = false
+        guard let pending = pendingReply else { return }
+        pendingReply = nil
+        guard !needsStationIdentity else { return }
+        prepareReply(to: pending)
+    }
+
+    /// The station-identity sheet was dismissed without filling both fields.
+    func stationSetupCancelled() {
+        stationSetupPresented = false
+        pendingReply = nil
     }
 
     /// Ports WSJT-X's processMessage reply decision (mainwindow.cpp): given a
@@ -1062,6 +1094,9 @@ private struct ReceiveTab: View {
                 }
             }
         }
+        .sheet(isPresented: $model.stationSetupPresented) {
+            StationSetupSheet(model: model)
+        }
     }
 
     @ViewBuilder
@@ -1256,6 +1291,53 @@ private struct WaterfallCanvas: View {
             }
         }
         .background(.black)
+    }
+}
+
+private struct StationSetupSheet: View {
+    @ObservedObject var model: RadioModemViewModel
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Callsign", text: $model.callsign)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                    TextField("Grid square", text: $model.gridsquare)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                    Button {
+                        model.useCurrentLocation()
+                    } label: {
+                        if model.isResolvingLocation {
+                            Label("Locating…", systemImage: "location")
+                        } else {
+                            Label("Use current location", systemImage: "location")
+                        }
+                    }
+                    .disabled(model.isResolvingLocation)
+                    if let locationError = model.locationError {
+                        Text(locationError).font(.caption).foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("Station identity")
+                } footer: {
+                    Text("A reply needs your callsign and grid square. FT8 messages carry the 4-character grid; both are also overlaid on transmitted pictures.")
+                }
+            }
+            .navigationTitle("Set Station")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { model.stationSetupCancelled() }
+                }
+                ToolbarItem(placement: .confirmation) {
+                    Button("Done") { model.stationSetupSaved() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }
 

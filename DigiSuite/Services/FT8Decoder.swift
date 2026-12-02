@@ -156,7 +156,11 @@ final class FT8Decoder: ReceiveModem {
         let readySpan = slotSeconds - 1.0
         let slotStart = floor((now - readySpan) / slotSeconds) * slotSeconds
         guard !decodedSlots.contains(slotStart) else { return [] }
-        guard let first = blockDates.first, first <= slotStart - 1.6 else { return [] }
+        // Reception may have resumed just before the slot (the reply cycle restarts
+        // capture only ~0.2 s after our transmission ends). The window clips to
+        // whatever audio exists, so only require that we were receiving before the
+        // message itself starts at slotStart + 0.5.
+        guard let first = blockDates.first, first < slotStart + 0.5 else { return [] }
         decodedSlots.insert(slotStart)
 
         let startTime = slotStart - 1.6
