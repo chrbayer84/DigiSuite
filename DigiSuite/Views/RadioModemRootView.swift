@@ -279,7 +279,7 @@ final class RadioModemViewModel: ObservableObject {
     private static func isFT8Grid(_ word: String) -> Bool {
         let chars = Array(word)
         guard chars.count == 4 else { return false }
-        let letters = ("A"..."R")
+        let letters: ClosedRange<Character> = "A"..."R"
         return letters.contains(chars[0]) && letters.contains(chars[1]) && chars[2].isNumber && chars[3].isNumber
     }
 
