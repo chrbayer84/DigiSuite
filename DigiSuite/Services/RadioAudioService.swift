@@ -141,6 +141,7 @@ final class RadioAudioCaptureService {
     private var interrupted = false
     private var lastTapDate = Date()
     private var lastWatchdogAt = Date.distantPast
+    private var resumeAttempts = 0
     private var observers: [NSObjectProtocol] = []
     private var levelPeak: Float = 0
     private var lastLevelAt = Date.distantPast
@@ -194,6 +195,7 @@ final class RadioAudioCaptureService {
         interrupted = false
         lastTapDate = Date()
         lastWatchdogAt = .distantPast
+        resumeAttempts = 0
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self, let channels = buffer.floatChannelData else { return }
             self.lastTapDate = Date()
@@ -280,10 +282,14 @@ final class RadioAudioCaptureService {
     private func checkEngineWatchdog() {
         guard running, !interrupted else { return }
         let now = Date()
+        let staleness = now.timeIntervalSince(lastTapDate)
+        if staleness < 1.0 {
+            resumeAttempts = 0
+        }
         guard now.timeIntervalSince(lastWatchdogAt) >= 1.0 else { return }
         lastWatchdogAt = now
-        guard now.timeIntervalSince(lastTapDate) > 1.5 else { return }
-        radioAudioLog.warning("no audio for \(Int(now.timeIntervalSince(self.lastTapDate))) s; restarting capture")
+        guard staleness > 1.5 else { return }
+        radioAudioLog.warning("no audio for \(Int(staleness)) s; restarting capture")
         resumeAfterInterruption()
     }
 
@@ -328,33 +334,51 @@ final class RadioAudioCaptureService {
     /// Reclaims the audio session after an interruption. Short gaps are bridged with
     /// silence so slot timing stays anchored to wall-clock; long gaps re-anchor the
     /// stream start instead (the FT8 decoder detects the jump and clears its history).
+    /// Reclaims the audio session after an interruption. Short gaps are bridged with
+    /// silence so slot timing stays anchored to wall-clock; long gaps re-anchor the
+    /// stream start instead (the FT8 decoder detects the jump and clears its history).
+    /// The engine work runs on the engine queue: a slow or failing restart must never
+    /// block the drain queue, which otherwise starves the ring and cascades into
+    /// losing most of the captured audio.
     private func resumeAfterInterruption() {
         guard running else { return }
         let gap = Date().timeIntervalSince(lastTapDate)
         let tapsStale = gap > 0.5
         interrupted = false
-        do {
-            if gap > 0.05 && gap <= 2.0 {
-                let silence = [Float](repeating: 0, count: Int((gap * inputRate).rounded()))
-                ring.write(silence, count: silence.count)
-            } else if gap > 2.0 {
-                streamStartDate = Date().addingTimeInterval(-Double(totalOutputSamples) / 12_000)
-            }
-            try AVAudioSession.sharedInstance().setActive(true)
-            // A wedged engine reports isRunning while delivering no taps; when the
-            // taps are stale, restart the engine outright so its I/O reconnects.
-            if tapsStale && engine.isRunning {
-                engine.stop()
-            }
-            if !engine.isRunning {
-                try engine.start()
-            }
-            if gap > 0.05 {
-                radioAudioLog.info("capture resumed after \(String(format: "%.1f", gap), privacy: .public) s gap")
-            }
-        } catch {
+        if gap > 0.05 && gap <= 2.0 {
+            let silence = [Float](repeating: 0, count: Int((gap * inputRate).rounded()))
+            ring.write(silence, count: silence.count)
+        } else if gap > 2.0 {
+            streamStartDate = Date().addingTimeInterval(-Double(totalOutputSamples) / 12_000)
+        }
+        resumeAttempts += 1
+        if resumeAttempts > 4 {
             stop()
-            onError?("Audio was interrupted and could not resume. Start reception again.")
+            onError?("The audio input is unavailable. Start reception again.")
+            return
+        }
+        radioAudioEngineQueue.async { [weak self] in
+            guard let self, self.running else { return }
+            do {
+                if tapsStale {
+                    radioAudioLog.warning("input wedged, restart attempt \(self.resumeAttempts)")
+                }
+                try AVAudioSession.sharedInstance().setActive(true)
+                // A wedged engine reports isRunning while delivering no taps; when the
+                // taps are stale, restart the engine outright so its I/O reconnects.
+                if tapsStale && self.engine.isRunning {
+                    self.engine.stop()
+                }
+                if !self.engine.isRunning {
+                    try self.engine.start()
+                }
+                if gap > 0.05 {
+                    radioAudioLog.info("capture resumed after \(String(format: "%.1f", gap), privacy: .public) s gap")
+                }
+            } catch {
+                self.stop()
+                self.onError?("Audio was interrupted and could not resume. Start reception again.")
+            }
         }
     }
 }
