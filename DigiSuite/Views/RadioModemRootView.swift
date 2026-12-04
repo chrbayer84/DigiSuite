@@ -524,7 +524,7 @@ final class RadioModemViewModel: ObservableObject {
             guard let self else { return }
             decodeQueue.async {
                 let output = pipeline.process(chunk)
-                self.capture.noteDecodeProgress(chunk.startDate)
+                self.capture.noteDecodeConsumed(upTo: chunk.startSample + Int64(chunk.samples.count))
                 // Decodes drive the auto-sequence's slot decisions: deliver them
                 // straight to the main queue (queue semantics). They previously rode
                 // the UI flush's asyncAfter timer, which on device ran tens of
@@ -913,8 +913,6 @@ final class RadioModemViewModel: ObservableObject {
                     txSequenceLastDecode = Date()
                     ft8ProcessMessage(message, tapped: false)
                 }
-            case .inputDegraded:
-                restartCaptureForDegradedInput(reason: "elevated noise floor, no signals")
             }
         }
     }

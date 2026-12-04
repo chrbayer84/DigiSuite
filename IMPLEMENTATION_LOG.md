@@ -320,18 +320,41 @@ so the same failure mode is recognized instantly if it reappears.
     gained a 30 s cooldown and only re-arms its attempt budget after the input
     demonstrably holds up for 60 s after a restart.
 
+21. **Post-TX decode deadlock: the latency gate compared dates, not depth.** The
+    first optimized-build field log showed every receive period of a reply cycle
+    producing zero decodes (no slot lines at all) until a manual stop/RX. The emit
+    gate dropped any chunk dated more than ~2 s past the newest date the decode
+    side had consumed — but during a suppressed transmission nothing is consumed,
+    so the reference date froze pre-TX while fresh audio is (truthfully) dated
+    post-TX: every resumed chunk measured "16 s behind" and was dropped forever
+    (dropped chunks never advance the reference — a deadlock only a full restart
+    reset). Fixed by counting depth in 12 kHz output samples instead of dates:
+    `emittedOutputSamples` (tap, advances only on emit) minus
+    `consumedOutputSamples` (decode side, `noteDecodeConsumed(upTo:)` after each
+    chunk). Suppression freezes the emitted counter instead of opening a date gap,
+    so a resumed feed flows immediately; the gate still bounds the consumer's
+    real backlog at ~2 s.
+    The same log falsified the decoder's floor-elevation watchdog: the station's
+    healthy noise floor swings ±10 dB with band conditions (its baseline anchored
+    to one quiet settling slot at -112 dB and then "recovered" a healthy -68 dB
+    band mid-QSO). The watchdog was removed — the deterministic ring-loss trigger
+    covers the starve mode, and the degraded-input family has not recurred since
+    the session-churn fixes.
+
 ## Open issues
 
-- **Field verification pending** for this round (tap-resident processing, decode
-  latency gate, restart cooldown/cap fix, FT8ReplyDecision): needs a live
-  multi-slot reply cycle plus a long RX soak — **in Release**; the last incident
-  log's dylib header showed a Debug build, whose -Onone decode cost is exactly
-  what overwhelmed the decode side and made every earlier timer/starvation problem
-  worse. Expect NO `buffer overflow` lines at all now (the tap drains its own
-  delivery; the ring cannot fill), no `capture starved` triggers, and a waterfall
-  at most ~2 s behind whatever the decode side can keep up with. The RRR -> 73
-  advance is unit-tested (`testFT8ReplyDecisionStandardExchange`); watch one live
-  exchange to confirm the decode event beats the next fire.
+- **Field verification pending** for this round (tap-resident processing, the
+  sample-count latency gate, FT8ReplyDecision): needs a live multi-slot reply
+  cycle plus a long RX soak on the optimized build (Debug now compiles the app
+  target with -O; the last log showed the optimized decode working — slot decodes
+  on schedule, `decoded=1` with clean peak/floor). Expect NO `buffer overflow`
+  lines (the tap drains its own delivery), NO `capture starved` triggers in
+  normal operation, and — the specific regression this round closes — slot
+  summaries during EVERY receive period of a reply cycle (`slot ... decoded=` at
+  each DX slot, starting ~1.5 s after `reception resumed after transmission`).
+  The RRR -> 73 advance is unit-tested
+  (`testFT8ReplyDecisionStandardExchange`); one live exchange should now walk
+  Tx1..Tx5 automatically without re-firing the same step.
 - **Residual unexplained starvation**: in the incident log the drain tick ran ~285 ms
   apart for ~60 s (losses growing ~200 ms per tick) with no code-level owner on the
   drain queue. The churn fix removes the observed trigger (the degraded input), and

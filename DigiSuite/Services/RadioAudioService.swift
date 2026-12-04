@@ -169,10 +169,14 @@ final class RadioAudioCaptureService {
     private var recentLostSeconds: Double = 0
     private var lossTriggerArmed = true
     private var lastLossDecayAt: Double = 0
-    // Wall epoch of the newest chunk the decode side has consumed; the tap drops
-    // fresh audio while the decode side is more than a couple of seconds behind so
-    // latency stays bounded instead of accumulating into a minutes-long backlog.
-    private var decodeConsumedAt: Double = 0
+    // Producer/consumer depth gauge for the emit gate, counted in 12 kHz output
+    // samples: emitted (by the tap) minus consumed (by the decode side). Comparing
+    // DATES deadlocks after a suppressed transmission — the consumer's last date
+    // stays pre-TX while fresh audio is dated post-TX, so every resumed chunk
+    // looked "16 s behind" and was dropped forever. Sample counts don't have that
+    // gap: suppression simply freezes the emitted counter.
+    private var emittedOutputSamples: Int64 = 0
+    private var consumedOutputSamples: Int64 = 0
     /// Fires when the capture pipeline loses sustained audio (ring overflow), the
     /// on-device signature of the starved-drain death spiral; the receiver should
     /// restart the capture like a manual Stop/RX would.
@@ -192,11 +196,12 @@ final class RadioAudioCaptureService {
         stateLock.unlock()
     }
 
-    /// The decode side reports its progress so the tap can drop audio (instead of
-    /// queueing it) when the consumer cannot keep up — bounded latency instead of
-    /// a growing backlog.
-    func noteDecodeProgress(_ chunkStartDate: Date) {
-        decodeConsumedAt = chunkStartDate.timeIntervalSince1970
+    /// The decode side reports consumed audio so the tap can drop incoming audio
+    /// (instead of queueing it) when the consumer cannot keep up — bounded latency
+    /// instead of a growing backlog. `endSample` is the chunk's absolute end in the
+    /// 12 kHz output stream, which only ever advances.
+    func noteDecodeConsumed(upTo endSample: Int64) {
+        consumedOutputSamples = max(consumedOutputSamples, endSample)
     }
 
     /// Plays a transmission through the capture engine's output: left = payload,
@@ -301,7 +306,8 @@ final class RadioAudioCaptureService {
         recentLostSeconds = 0
         lastLossDecayAt = Date().timeIntervalSince1970
         lossTriggerArmed = true
-        decodeConsumedAt = Date().timeIntervalSince1970
+        emittedOutputSamples = 0
+        consumedOutputSamples = 0
         stateLock.lock()
         pendingFormat = nil
         reanchorRequested = false
@@ -407,17 +413,19 @@ final class RadioAudioCaptureService {
             }
             let output = resampler.process(input, sampleRate: inputRate)
             guard !output.isEmpty else { continue }
-            let startDate = streamStartDate.addingTimeInterval(Double(totalOutputSamples) / 12_000)
-            if suppressedNow || startDate.timeIntervalSince1970 - decodeConsumedAt > 2.0 {
+            if suppressedNow || emittedOutputSamples - consumedOutputSamples > 24_000 {
                 // Either reception is paused for a transmission, or the decode side
-                // is hopelessly behind: drop the batch but keep the stream clock
-                // advancing so the resumed feed is dated truthfully.
+                // is more than ~2 s behind: drop the batch but keep the stream clock
+                // advancing so the resumed feed is dated truthfully. Only EMITTED
+                // samples advance the consumer's depth gauge.
                 totalOutputSamples += Int64(output.count)
                 continue
             }
+            let startDate = streamStartDate.addingTimeInterval(Double(totalOutputSamples) / 12_000)
             let chunk = AudioChunk(samples: output, sampleRate: 12_000,
                                    startSample: totalOutputSamples, startDate: startDate)
             totalOutputSamples += Int64(output.count)
+            emittedOutputSamples += Int64(output.count)
             onAudio?(chunk)
         }
     }
