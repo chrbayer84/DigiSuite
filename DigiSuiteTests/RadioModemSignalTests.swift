@@ -109,6 +109,20 @@ final class RadioModemSignalTests: XCTestCase {
         XCTAssertGreaterThan(rows[0].decibels[32], -12)
     }
 
+    func testSpectrumAnalyzerDefaultHopYieldsOneLinePerSecond() {
+        let analyzer = SpectrumAnalyzer()
+        let audio = tone(frequency: 1_500, duration: 3.0, amplitude: 0.8)
+        let rows = analyzer.append(audio)
+        // Default hop 3072 x 4 hops = 12288 samples (1.024 s) per display line, so
+        // three seconds of audio produces three lines and the 180-row history spans
+        // roughly three minutes.
+        XCTAssertEqual(rows.count, 3)
+        guard rows.count == 3 else { return }
+        XCTAssertEqual(rows[1].sampleTime - rows[0].sampleTime, 12_288.0 / 12_000, accuracy: 0.01)
+        XCTAssertEqual(rows[0].decibels.count, 65)
+        XCTAssertGreaterThan(rows[0].decibels[32], -12)
+    }
+
     func testVISStartsEachMode() {
         let cases: [(vis: UInt8, name: String, width: Int, height: Int)] = [
             (0x08, "Robot 36", 320, 240),

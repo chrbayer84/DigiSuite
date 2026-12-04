@@ -10,7 +10,7 @@ final class RadioReceivePipeline: @unchecked Sendable {
     private let queue = DispatchQueue(label: "radio.receive.pipeline", qos: .userInitiated)
     private var decoder: ReceiveModem = FT8Decoder()
     private let spectrum = SpectrumAnalyzer(sampleRate: 12_000, transformSize: 256,
-                                            hopSize: 768, hopsPerLine: 4)
+                                            hopSize: 3_072, hopsPerLine: 4)
 
     func setMode(_ mode: RadioModeID) {
         queue.sync {

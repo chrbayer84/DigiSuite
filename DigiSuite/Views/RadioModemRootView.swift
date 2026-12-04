@@ -563,6 +563,8 @@ final class RadioModemViewModel: ObservableObject {
                     if !rows.isEmpty {
                         self.lastWaterfallRowAt = Date()
                     }
+                    // One display line per second (SpectrumAnalyzer hop x hopsPerLine),
+                    // so 180 rows keeps ~3 minutes of history on screen.
                     if self.waterfallRows.count > 180 {
                         self.waterfallRows.removeLast(self.waterfallRows.count - 180)
                     }

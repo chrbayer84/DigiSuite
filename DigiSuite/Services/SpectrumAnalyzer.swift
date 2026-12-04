@@ -16,7 +16,7 @@ final class SpectrumAnalyzer {
     private var averagedLevels: [Float]?
     private var averagedHops = 0
 
-    init(sampleRate: Double = 12_000, transformSize: Int = 256, hopSize: Int = 768, hopsPerLine: Int = 4) {
+    init(sampleRate: Double = 12_000, transformSize: Int = 256, hopSize: Int = 3_072, hopsPerLine: Int = 4) {
         precondition(transformSize > 0 && transformSize.nonzeroBitCount == 1)
         precondition(hopsPerLine > 0)
         self.sampleRate = sampleRate
@@ -63,9 +63,11 @@ final class SpectrumAnalyzer {
                 levels[k] = max(-120, 10 * log10(max(power, 1e-12)))
             }
             // Average hopsPerLine hop spectra into one display line, like WSJT-X's
-            // waterfall averaging (plotter.cpp m_waterfallAvg): ~4 lines per second
-            // instead of ~31, so publishing and redrawing stay cheap and one screen
-            // of rows covers the better part of a minute.
+            // waterfall averaging (plotter.cpp m_waterfallAvg). A 3072-sample hop
+            // (0.256 s) times 4 hops yields one line per second: 4x fewer DFTs and
+            // redraws than the old 768-sample hop, and the 180-row screen history
+            // now spans ~3 minutes instead of ~46 s. Averaging the same 4 hops keeps
+            // the display's smoothing unchanged.
             if averagedLevels == nil { averagedLevels = [Float](repeating: 0, count: levels.count) }
             for k in 0..<levels.count {
                 averagedLevels?[k] += levels[k]

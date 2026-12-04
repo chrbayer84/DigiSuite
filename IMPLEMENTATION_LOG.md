@@ -29,7 +29,7 @@ History is local-only; reception is foreground-only; PTT is a right-channel VOX 
 | `DigiSuite/Services/FT8Constants.swift` | LDPC tables, Costas, Gray map. |
 | `DigiSuite/Services/RadioAudioService.swift` | Capture (route rate -> 12 kHz decimation in the drain, 10 s ring, 1.5 s tap watchdog, auto-resume, config-change recovery), feed suppression for transmissions (engine/session untouched), transmission playback through the capture engine's permanently-connected player (`playTransmission`), standalone `.playback` player only for TX from idle; os_log category `audio`. |
 | `DigiSuite/Services/RadioReceivePipeline.swift` | Serial pipeline: mode decoder + shared spectrum analyzer. Fed on the dedicated `radio.receive.decode` queue, never on the drain queue. |
-| `DigiSuite/Services/SpectrumAnalyzer.swift` | Waterfall source: averages 4 hop spectra per display line (~4 lines/s), WSJT-X `m_waterfallAvg` style. |
+| `DigiSuite/Services/SpectrumAnalyzer.swift` | Waterfall source: averages 4 hop spectra per display line (~1 line/s), WSJT-X `m_waterfallAvg` style; 180-row history covers ~3 minutes. |
 | `DigiSuite/Services/Robot36Decoder.swift` | SSTV mode catalog + `SSTVDecoder` (VIS auto-detect, 1 ms frames). |
 | `DigiSuite/Services/Robot36Encoder.swift` | `SSTVEncoder`/`SSTVTransmitter` for all ten modes. |
 | `DigiSuite/Views/RadioModemRootView.swift` | View model + all UI. Contains the FT8 auto-reply state machine (port of WSJT-X `processMessage`/`genStdMsgs` policy), the slot scheduler, the coalesced UI flush, the station-identity sheet; os_log category `sequence`. |
@@ -168,10 +168,12 @@ so the same failure mode is recognized instantly if it reappears.
     (~11.7k per frame at display rate) saturated the render pipeline; the device
     thermal-throttled after minutes and everything downstream starved. Fixed: cells
     batched into one path per quantized palette bucket (32 fills/frame). Later also
-    decimated to averaged display lines (4 hop spectra per line, ~4 lines/s), matching
-    WSJT-X `plotter.cpp` `m_waterfallAvg`; a screen now covers ~45 s of passband.
-    The waterfall intentionally freezes during transmit (history preserved) and is only
-    cleared by the Clear button.
+    decimated to averaged display lines (4 hop spectra per line), matching WSJT-X
+    `plotter.cpp` `m_waterfallAvg`. The hop was widened from 768 to 3072 samples so a
+    line spans ~1 s instead of ~0.25 s: 4x fewer DFTs and redraws, and the 180-row
+    history now covers ~3 minutes of passband instead of ~45 s. The waterfall
+    intentionally freezes during transmit (history preserved) and is only cleared by
+    the Clear button.
 
 13. **Compound callsigns were useless on air.** `pack28` hashed nonstandard calls
     (e.g. W1/DL4YA) into `<...>`, which no receiver could resolve. Ported WSJT-X's
