@@ -225,17 +225,63 @@ struct SpectrumRow: Equatable, Sendable {
     let sampleTime: TimeInterval
 }
 
-/// A completed FT8 QSO, stored in history as a single entity.
+/// A completed QSO, stored in history as a single entity. `report` is our sent
+/// report; `dxReport` is the partner's report to us.
 struct QSORecord: Identifiable, Codable, Equatable {
     let id: UUID
+    let mode: RadioModeID
+    let startedAt: Date?
     let completedAt: Date
     let myCallsign: String
+    let myGrid: String?
     let dxCallsign: String
     let dxGrid: String?
     let report: String?
+    let dxReport: String?
+    /// The received SSTV picture this QSO logged, when applicable.
+    let sourceID: UUID?
+
+    init(id: UUID = UUID(), mode: RadioModeID = .ft8, startedAt: Date? = nil,
+         completedAt: Date = .now, myCallsign: String, myGrid: String? = nil,
+         dxCallsign: String, dxGrid: String? = nil, report: String? = nil,
+         dxReport: String? = nil, sourceID: UUID? = nil) {
+        self.id = id
+        self.mode = mode
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+        self.myCallsign = myCallsign
+        self.myGrid = myGrid
+        self.dxCallsign = dxCallsign
+        self.dxGrid = dxGrid
+        self.report = report
+        self.dxReport = dxReport
+        self.sourceID = sourceID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, mode, startedAt, completedAt, myCallsign, myGrid
+        case dxCallsign, dxGrid, report, dxReport, sourceID
+    }
+
+    /// History written before these fields existed decodes with `mode == .ft8` and
+    /// the newer optionals absent.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        mode = try container.decodeIfPresent(RadioModeID.self, forKey: .mode) ?? .ft8
+        startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
+        completedAt = try container.decode(Date.self, forKey: .completedAt)
+        myCallsign = try container.decode(String.self, forKey: .myCallsign)
+        myGrid = try container.decodeIfPresent(String.self, forKey: .myGrid)
+        dxCallsign = try container.decode(String.self, forKey: .dxCallsign)
+        dxGrid = try container.decodeIfPresent(String.self, forKey: .dxGrid)
+        report = try container.decodeIfPresent(String.self, forKey: .report)
+        dxReport = try container.decodeIfPresent(String.self, forKey: .dxReport)
+        sourceID = try container.decodeIfPresent(UUID.self, forKey: .sourceID)
+    }
 
     var summaryLine: String {
-        var parts = ["FT8"]
+        var parts = [mode.title]
         if let dxGrid, !dxGrid.isEmpty { parts.append(dxGrid) }
         if let report, !report.isEmpty { parts.append("RST \(report)") }
         parts.append(completedAt.formatted(date: .abbreviated, time: .shortened))

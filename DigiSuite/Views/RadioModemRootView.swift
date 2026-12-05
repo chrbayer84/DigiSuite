@@ -234,6 +234,8 @@ final class RadioModemViewModel: ObservableObject {
 
     // The partner's grid captured from their messages, for the QSO log entry.
     @Published private(set) var dxGrid: String?
+    private var qsoStartedAt: Date?
+    private var dxReport: String?
     @Published var qsoLogPresented = false
     private(set) var pendingQSO: QSORecord?
 
@@ -254,6 +256,12 @@ final class RadioModemViewModel: ObservableObject {
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
+            if !txSequenceActive {
+                // A tap outside an active exchange starts a fresh QSO: note its start
+                // time and clear the previous partner's report.
+                qsoStartedAt = Date()
+                dxReport = nil
+            }
             if let dx = Self.extractDXCallsign(from: message.text, myCall: callsign) {
                 dxCallsign = dx
             }
@@ -289,6 +297,14 @@ final class RadioModemViewModel: ObservableObject {
     private func ft8ProcessMessage(_ message: DecodedText, tapped: Bool) {
         if let snr = message.snr {
             report = String(format: "%+03d", Int32(clamping: snr))
+        }
+        // Remember the partner's report to us (e.g. "R-15") for the QSO log entry.
+        if let last = message.text.split(separator: " ").last {
+            var token = String(last).uppercased()
+            if token.hasPrefix("R") { token.removeFirst() }
+            if let value = Int(token), (-50...49).contains(value) {
+                dxReport = String(format: "%+03d", value)
+            }
         }
         switch FT8ReplyDecision.decide(message: message.text, myCall: callsign,
                                        dxCallsign: dxCallsign, progress: txSequenceProgress,
@@ -343,6 +359,8 @@ final class RadioModemViewModel: ObservableObject {
     /// Halts the sequence without touching reception (used when RX stops, TX stops,
     /// or the QSO completes).
     private func cancelTxSequence() {
+        qsoStartedAt = nil
+        dxReport = nil
         guard txSequenceActive else { return }
         txSequenceActive = false
         txSequenceGeneration += 1
@@ -369,11 +387,14 @@ final class RadioModemViewModel: ObservableObject {
         guard !qsoLogPresented,
               !dxCallsign.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         let trimmedReport = report.trimmingCharacters(in: .whitespaces)
-        pendingQSO = QSORecord(id: UUID(), completedAt: Date(),
+        let trimmedGrid = gridsquare.trimmingCharacters(in: .whitespaces)
+        pendingQSO = QSORecord(mode: .ft8, startedAt: qsoStartedAt, completedAt: Date(),
                               myCallsign: callsign.trimmingCharacters(in: .whitespaces).uppercased(),
+                              myGrid: trimmedGrid.isEmpty ? nil : trimmedGrid,
                               dxCallsign: dxCallsign.trimmingCharacters(in: .whitespaces).uppercased(),
                               dxGrid: dxGrid,
-                              report: trimmedReport.isEmpty ? nil : trimmedReport)
+                              report: trimmedReport.isEmpty ? nil : trimmedReport,
+                              dxReport: dxReport)
         qsoLogPresented = true
     }
 
@@ -384,12 +405,16 @@ final class RadioModemViewModel: ObservableObject {
             history.add(.qso(qso))
         }
         pendingQSO = nil
+        qsoStartedAt = nil
+        dxReport = nil
     }
 
     /// "Discard" in the QSO sheet: nothing is stored.
     func qsoLogCancelled() {
         qsoLogPresented = false
         pendingQSO = nil
+        qsoStartedAt = nil
+        dxReport = nil
     }
 
     private func scheduleNextTxTransmission() {
@@ -1077,7 +1102,7 @@ struct RadioModemRootView: View {
             TransmitTab(model: model)
                 .tabItem { Label("Transmit", systemImage: "antenna.radiowaves.left.and.right") }
                 .tag(1)
-            HistoryTab(store: model.history)
+            HistoryTab(store: model.history, model: model)
                 .tabItem { Label("History", systemImage: "clock.arrow.circlepath") }
                 .tag(2)
             SettingsTab(model: model)
@@ -1740,6 +1765,26 @@ private struct OverlayPreview: View {
 
 private struct HistoryTab: View {
     @ObservedObject var store: RadioHistoryStore
+    @ObservedObject var model: RadioModemViewModel
+
+    @State private var activeSheet: HistorySheet?
+    @State private var exportError: String?
+
+    private enum HistorySheet: Identifiable {
+        case share(URL)
+        case logSSTV(RadioPicture)
+
+        var id: String {
+            switch self {
+            case .share(let url): return "share-\(url.path)"
+            case .logSSTV(let picture): return "log-\(picture.id.uuidString)"
+            }
+        }
+    }
+
+    private var hasQSOs: Bool {
+        store.items.contains { if case .qso = $0 { return true } else { return false } }
+    }
 
     var body: some View {
         NavigationStack {
@@ -1765,6 +1810,16 @@ private struct HistoryTab: View {
                                 }
                                 Text(picture.startedAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                             }
+                            Spacer(minLength: 0)
+                            if picture.complete, !hasLoggedQSO(for: picture) {
+                                Button {
+                                    activeSheet = .logSSTV(picture)
+                                } label: {
+                                    Image(systemName: "square.and.pencil")
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("Log QSO")
+                            }
                         }
                     case .qso(let qso):
                         VStack(alignment: .leading, spacing: 4) {
@@ -1779,7 +1834,148 @@ private struct HistoryTab: View {
                 }
             }
             .navigationTitle("History")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        exportADIF()
+                    } label: {
+                        Label("Export ADIF", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(!hasQSOs)
+                }
+            }
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .share(let url):
+                    ActivityView(activityItems: [url])
+                case .logSSTV(let picture):
+                    SSTVLogSheet(store: store, model: model, picture: picture)
+                }
+            }
+            .alert("Export failed", isPresented: Binding(
+                get: { exportError != nil },
+                set: { if !$0 { exportError = nil } }
+            )) {
+                Button("OK", role: .cancel) { exportError = nil }
+            } message: {
+                Text(exportError ?? "")
+            }
         }
+    }
+
+    private func hasLoggedQSO(for picture: RadioPicture) -> Bool {
+        store.items.contains { item in
+            if case .qso(let qso) = item { return qso.sourceID == picture.id }
+            return false
+        }
+    }
+
+    private func exportADIF() {
+        let qsos: [QSORecord] = store.items.compactMap { item in
+            if case .qso(let qso) = item { return qso }
+            return nil
+        }
+        let text = ADIFExporter.export(qsos: qsos)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "DigiSuite-\(formatter.string(from: Date())).adi"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            activeSheet = .share(url)
+        } catch {
+            exportError = error.localizedDescription
+        }
+    }
+}
+
+/// Wraps `UIActivityViewController` so ADIF files can be shared via the iOS share
+/// sheet (AirDrop, Files, mail, and other ADIF-aware apps).
+private struct ActivityView: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// Manually logs a completed SSTV picture as a QSO, since SSTV exchanges carry no
+/// structured callsign/report fields the app can capture automatically.
+private struct SSTVLogSheet: View {
+    @ObservedObject var store: RadioHistoryStore
+    @ObservedObject var model: RadioModemViewModel
+    let picture: RadioPicture
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var dxCallsign = ""
+    @State private var dxGrid = ""
+    @State private var report = ""
+
+    private var myCallsign: String {
+        model.callsign.trimmingCharacters(in: .whitespaces).uppercased()
+    }
+
+    private var myGrid: String {
+        model.gridsquare.trimmingCharacters(in: .whitespaces).uppercased()
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("SSTV QSO") {
+                    LabeledContent("My call", value: myCallsign.isEmpty ? "Not set" : myCallsign)
+                    LabeledContent("My grid", value: myGrid.isEmpty ? "Not set" : myGrid)
+                }
+                Section("DX station") {
+                    TextField("DX callsign", text: $dxCallsign)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                    TextField("DX grid", text: $dxGrid)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                    TextField("RST report sent", text: $report)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Section {
+                    Text("The picture's start time is used as the QSO start. Logging stores one history entry for this exchanged image.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Log SSTV QSO")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { save() }
+                        .bold()
+                        .disabled(dxCallsign.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func save() {
+        let call = dxCallsign.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !call.isEmpty else { return }
+        let grid = dxGrid.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let rpt = report.trimmingCharacters(in: .whitespacesAndNewlines)
+        let qso = QSORecord(mode: .robot36, startedAt: picture.startedAt, completedAt: Date(),
+                            myCallsign: myCallsign,
+                            myGrid: myGrid.isEmpty ? nil : myGrid,
+                            dxCallsign: call,
+                            dxGrid: grid.isEmpty ? nil : grid,
+                            report: rpt.isEmpty ? nil : rpt,
+                            sourceID: picture.id)
+        store.add(.qso(qso))
+        dismiss()
     }
 }
 
@@ -1872,7 +2068,7 @@ private struct SettingsTab: View {
                 }
                 Section("History") {
                     LabeledContent("Storage", value: "On this device")
-                    LabeledContent("Kept in history", value: "Completed FT8 QSOs and received SSTV pictures")
+                    LabeledContent("Kept in history", value: "Completed FT8 and SSTV QSOs and received SSTV pictures")
                 }
                 Section("Modems") {
                     LabeledContent("Robot 36 SSTV", value: "Receive and transmit")

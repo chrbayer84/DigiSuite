@@ -214,6 +214,59 @@ final class RadioModemSignalTests: XCTestCase {
         XCTAssertTrue(record.summaryLine.hasPrefix("FT8 · EN37 · RST -07 · "))
     }
 
+    func testADIFExportHeaderAndFT8Record() {
+        let now = Date(timeIntervalSince1970: 0)
+        let qso = QSORecord(mode: .ft8, startedAt: now, completedAt: now,
+                            myCallsign: "K1ABC", myGrid: "FN42",
+                            dxCallsign: "W9XYZ", dxGrid: "EN37", report: "-05")
+        let text = ADIFExporter.export(qsos: [qso], now: now, programVersion: "1.0")
+
+        XCTAssertTrue(text.hasPrefix("ADIF Export\n<adif_ver:5>3.1.4\n"))
+        XCTAssertTrue(text.contains("<created_timestamp:15>19700101 000000"))
+        XCTAssertTrue(text.contains("<programid:9>DigiSuite"))
+        XCTAssertTrue(text.contains("<programversion:3>1.0"))
+        XCTAssertTrue(text.contains("<eoh>"))
+        XCTAssertTrue(text.contains("<call:5>W9XYZ"))
+        XCTAssertTrue(text.contains("<mode:3>FT8"))
+        XCTAssertTrue(text.contains("<qso_date:8>19700101"))
+        XCTAssertTrue(text.contains("<time_on:6>000000"))
+        XCTAssertTrue(text.contains("<station_callsign:5>K1ABC"))
+        XCTAssertTrue(text.contains("<my_gridsquare:4>FN42"))
+        XCTAssertTrue(text.contains("<gridsquare:4>EN37"))
+        XCTAssertTrue(text.contains("<rst_sent:3>-05"))
+        XCTAssertTrue(text.contains("<eor>"))
+    }
+
+    func testADIFExportSSTVOmitsMissingFields() {
+        let now = Date(timeIntervalSince1970: 0)
+        let qso = QSORecord(mode: .robot36, completedAt: now,
+                            myCallsign: "K1ABC", dxCallsign: "W9XYZ")
+        let text = ADIFExporter.export(qsos: [qso], now: now, programVersion: "1.0")
+
+        XCTAssertTrue(text.contains("<mode:4>SSTV"))
+        XCTAssertFalse(text.contains("<gridsquare"))
+        XCTAssertFalse(text.contains("<rst_sent"))
+        XCTAssertFalse(text.contains("<my_gridsquare"))
+    }
+
+    func testADIFExportSortsChronologically() {
+        let early = QSORecord(mode: .ft8, startedAt: Date(timeIntervalSince1970: 1_000),
+                              completedAt: Date(timeIntervalSince1970: 1_030),
+                              myCallsign: "K1ABC", dxCallsign: "W9XYZ")
+        let late = QSORecord(mode: .ft8, startedAt: Date(timeIntervalSince1970: 2_000),
+                             completedAt: Date(timeIntervalSince1970: 2_030),
+                             myCallsign: "K1ABC", dxCallsign: "N0ABC")
+        let text = ADIFExporter.export(qsos: [late, early], programVersion: "1.0")
+
+        let earlyRange = text.range(of: "<call:5>W9XYZ")
+        let lateRange = text.range(of: "<call:5>N0ABC")
+        XCTAssertNotNil(earlyRange)
+        XCTAssertNotNil(lateRange)
+        if let earlyRange, let lateRange {
+            XCTAssertLessThan(earlyRange.lowerBound, lateRange.lowerBound)
+        }
+    }
+
     func testStreamingResamplerProducesTwelveKilohertzOutput() {
         let inputRate = 48_000.0
         let source = tone(frequency: 1_500, duration: 1, amplitude: 0.5, sampleRate: inputRate)

@@ -17,10 +17,12 @@ something compiles; ask the user to run the build command in the Build/test sect
 Two modems work end to end on device: **FT8** (receive, transmit, and a WSJT-X-style
 auto-reply sequence) and **SSTV** (ten modes, VIS auto-detect on receive, selectable
 submode on transmit). RTTY is architecture-reserved only. FT8 is the default mode.
-History is local-only and holds exactly two kinds of entries: completed FT8 QSOs
-(one entity per QSO, captured via the end-of-QSO "Log QSO" sheet) and received SSTV
-pictures — decoded and sent lines are never stored (legacy text entries are dropped
-on load). Reception is foreground-only; PTT is a right-channel VOX tone.
+History is local-only and holds exactly two kinds of entries: completed QSOs (FT8
+ones captured via the end-of-QSO "Log QSO" sheet, SSTV ones logged manually from a
+completed picture) and received SSTV pictures — decoded and sent lines are never
+stored (legacy text entries are dropped on load). Logged QSOs can be exported as an
+ADIF file through the iOS share sheet. Reception is foreground-only; PTT is a
+right-channel VOX tone.
 
 ### Architecture map
 
@@ -37,7 +39,8 @@ on load). Reception is foreground-only; PTT is a right-channel VOX tone.
 | `DigiSuite/Services/Robot36Encoder.swift` | `SSTVEncoder`/`SSTVTransmitter` for all ten modes. |
 | `DigiSuite/Views/RadioModemRootView.swift` | View model + all UI. Contains the FT8 auto-reply state machine (port of WSJT-X `processMessage`/`genStdMsgs` policy), the slot scheduler, the coalesced UI flush, the station-identity sheet; os_log category `sequence`. |
 | `DigiSuite/Services/RadioHistoryStore.swift` | Local persisted history: completed QSOs (`QSORecord`, one entity per QSO) and received pictures; legacy text entries dropped on load; coalesced (max one write per 2 s) background persistence. |
-| `DigiSuite/Models/RadioModemModels.swift` | Shared types incl. `DecodedText(sentByMe:)`, `FT8TransmitPeriod`, `FT8QSOProgress`. |
+| `DigiSuite/Services/ADIFExporter.swift` | ADIF 3.1.4 text export of logged `QSORecord`s (UTC dates, oldest-first, WSJT-X `QSOToADIF` field layout); handed to the share sheet from History. |
+| `DigiSuite/Models/RadioModemModels.swift` | Shared types incl. `DecodedText(sentByMe:)`, `FT8TransmitPeriod`, `FT8QSOProgress`; `QSORecord` now carries mode/times/grids/reports/source picture id with backward-compatible decoding. |
 
 ### Sample-rate architecture (matches both references)
 
@@ -343,6 +346,22 @@ so the same failure mode is recognized instantly if it reappears.
     band mid-QSO). The watchdog was removed — the deterministic ring-loss trigger
     covers the starve mode, and the degraded-input family has not recurred since
     the session-churn fixes.
+
+### ADIF export and manual SSTV QSO logging (2026-12-04)
+
+`QSORecord` gained `mode`, `startedAt`, `myGrid`, `dxReport`, and `sourceID`; the
+history index persists them as optional fields, and old `history.json` entries still
+decode (mode defaults to `.ft8`). FT8 logging records the QSO start when a tap arms
+a fresh exchange and captures the partner's signed report (`R-15` -> `-15`) as
+`dxReport`, while the existing `report` remains our sent report. A completed SSTV
+picture now offers a "Log QSO" action in History; it opens a small sheet for the DX
+call (required), grid, and sent report, then stores one `.robot36` QSO carrying the
+picture's `sourceID` so the same picture cannot be logged twice. The History toolbar
+"Export ADIF" button writes all QSOs oldest-first as ADIF 3.1.4 to a timestamped
+temporary `.adi` file and presents `UIActivityViewController` (iOS share sheet), not
+`.fileExporter`. The format is a Swift reimplementation of WSJT-X's
+`LogBook::QSOToADIF` record layout and `WorkedBefore::add` header/EOR writer (see
+`ADIFExporter.swift`); no C++ was copied.
 
 ## Open issues
 

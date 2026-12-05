@@ -22,6 +22,10 @@ final class RadioHistoryStore: ObservableObject {
         var dxCallsign: String?
         var dxGrid: String?
         var report: String?
+        var startedAt: Date?
+        var myGrid: String?
+        var dxReport: String?
+        var sourceID: UUID?
     }
 
     private let directory: URL
@@ -47,9 +51,11 @@ final class RadioHistoryStore: ObservableObject {
                                                  frequencyOffsetHz: entry.offsetHz ?? 0))
                 }
                 if entry.kind == "qso", let dx = entry.dxCallsign {
-                    return .qso(QSORecord(id: entry.id, completedAt: entry.date,
-                                          myCallsign: entry.myCallsign ?? "", dxCallsign: dx,
-                                          dxGrid: entry.dxGrid, report: entry.report))
+                    return .qso(QSORecord(id: entry.id, mode: entry.mode,
+                                          startedAt: entry.startedAt, completedAt: entry.date,
+                                          myCallsign: entry.myCallsign ?? "", myGrid: entry.myGrid,
+                                          dxCallsign: dx, dxGrid: entry.dxGrid, report: entry.report,
+                                          dxReport: entry.dxReport, sourceID: entry.sourceID))
                 }
                 // Legacy decoded/sent text entries are dropped: history keeps only
                 // completed SSTV pictures and completed QSOs.
@@ -111,13 +117,16 @@ final class RadioHistoryStore: ObservableObject {
                                width: picture.width, height: picture.height, complete: picture.complete,
                                offsetHz: picture.frequencyOffsetHz, imageFile: "\(picture.id.uuidString).rgba",
                                message: nil, frequencyHz: nil, snr: nil,
-                               myCallsign: nil, dxCallsign: nil, dxGrid: nil, report: nil)
+                               myCallsign: nil, dxCallsign: nil, dxGrid: nil, report: nil,
+                               startedAt: nil, myGrid: nil, dxReport: nil, sourceID: nil)
         case .qso(let qso):
-            return StoredEntry(kind: "qso", id: qso.id, mode: .ft8, date: qso.completedAt,
+            return StoredEntry(kind: "qso", id: qso.id, mode: qso.mode, date: qso.completedAt,
                                width: nil, height: nil, complete: nil, offsetHz: nil, imageFile: nil,
                                message: nil, frequencyHz: nil, snr: nil,
                                myCallsign: qso.myCallsign, dxCallsign: qso.dxCallsign,
-                               dxGrid: qso.dxGrid, report: qso.report)
+                               dxGrid: qso.dxGrid, report: qso.report,
+                               startedAt: qso.startedAt, myGrid: qso.myGrid,
+                               dxReport: qso.dxReport, sourceID: qso.sourceID)
         }
     }
 }
