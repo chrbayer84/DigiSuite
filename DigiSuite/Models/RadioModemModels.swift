@@ -225,31 +225,49 @@ struct SpectrumRow: Equatable, Sendable {
     let sampleTime: TimeInterval
 }
 
+/// A completed FT8 QSO, stored in history as a single entity.
+struct QSORecord: Identifiable, Codable, Equatable {
+    let id: UUID
+    let completedAt: Date
+    let myCallsign: String
+    let dxCallsign: String
+    let dxGrid: String?
+    let report: String?
+
+    var summaryLine: String {
+        var parts = ["FT8"]
+        if let dxGrid, !dxGrid.isEmpty { parts.append(dxGrid) }
+        if let report, !report.isEmpty { parts.append("RST \(report)") }
+        parts.append(completedAt.formatted(date: .abbreviated, time: .shortened))
+        return parts.joined(separator: " · ")
+    }
+}
+
 enum RadioHistoryItem: Identifiable, Codable, Equatable {
     case picture(RadioPicture)
-    case text(DecodedText)
+    case qso(QSORecord)
 
     var id: UUID {
         switch self {
         case .picture(let picture): return picture.id
-        case .text(let message): return message.id
+        case .qso(let qso): return qso.id
         }
     }
 
     var date: Date {
         switch self {
         case .picture(let picture): return picture.startedAt
-        case .text(let message): return message.receivedAt
+        case .qso(let qso): return qso.completedAt
         }
     }
 
-    private enum CodingKeys: String, CodingKey { case type, picture, text }
+    private enum CodingKeys: String, CodingKey { case type, picture, qso }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         switch try container.decode(String.self, forKey: .type) {
         case "picture": self = .picture(try container.decode(RadioPicture.self, forKey: .picture))
-        case "text": self = .text(try container.decode(DecodedText.self, forKey: .text))
+        case "qso": self = .qso(try container.decode(QSORecord.self, forKey: .qso))
         default: throw DecodingError.dataCorruptedError(forKey: .type, in: container, debugDescription: "Unknown history item")
         }
     }
@@ -260,9 +278,9 @@ enum RadioHistoryItem: Identifiable, Codable, Equatable {
         case .picture(let picture):
             try container.encode("picture", forKey: .type)
             try container.encode(picture, forKey: .picture)
-        case .text(let message):
-            try container.encode("text", forKey: .type)
-            try container.encode(message, forKey: .text)
+        case .qso(let qso):
+            try container.encode("qso", forKey: .type)
+            try container.encode(qso, forKey: .qso)
         }
     }
 }

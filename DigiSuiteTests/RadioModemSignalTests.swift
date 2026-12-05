@@ -204,6 +204,16 @@ final class RadioModemSignalTests: XCTestCase {
                                                progress: .rogerReport, tapped: false), .step(5, .signoff))
     }
 
+    func testQSOHistoryItemRoundTrip() throws {
+        let record = QSORecord(id: UUID(), completedAt: Date(timeIntervalSince1970: 1_797_000_000),
+                               myCallsign: "DL4YA", dxCallsign: "WA4XYZ", dxGrid: "EN37", report: "-07")
+        let item = RadioHistoryItem.qso(record)
+        let data = try JSONEncoder().encode(item)
+        let decoded = try JSONDecoder().decode(RadioHistoryItem.self, from: data)
+        XCTAssertEqual(decoded, item)
+        XCTAssertTrue(record.summaryLine.hasPrefix("FT8 · EN37 · RST -07 · "))
+    }
+
     func testStreamingResamplerProducesTwelveKilohertzOutput() {
         let inputRate = 48_000.0
         let source = tone(frequency: 1_500, duration: 1, amplitude: 0.5, sampleRate: inputRate)

@@ -232,6 +232,11 @@ final class RadioModemViewModel: ObservableObject {
     @Published var stationSetupPresented = false
     private var pendingReply: DecodedText?
 
+    // The partner's grid captured from their messages, for the QSO log entry.
+    @Published private(set) var dxGrid: String?
+    @Published var qsoLogPresented = false
+    private(set) var pendingQSO: QSORecord?
+
     /// Tapping a decoded message arms a WSJT-X-style auto-sequence: the app stays on
     /// the RX pane, transmits the reply in the next matching (opposite-parity) slot,
     /// returns to receive for the following period, and advances through the
@@ -251,6 +256,9 @@ final class RadioModemViewModel: ObservableObject {
         withTransaction(transaction) {
             if let dx = Self.extractDXCallsign(from: message.text, myCall: callsign) {
                 dxCallsign = dx
+            }
+            if let grid = message.text.split(separator: " ").first(where: { FT8ReplyDecision.isFT8Grid(String($0)) }) {
+                dxGrid = String(grid).uppercased()
             }
             let slot = Int(message.receivedAt.timeIntervalSince1970 / 15.0)
             ft8TXPeriod = slot % 2 == 0 ? .odd : .even
@@ -288,6 +296,11 @@ final class RadioModemViewModel: ObservableObject {
         case .step(let number, let progress):
             txSequenceStep = number
             txSequenceProgress = progress
+            if progress == .report, let grid = message.text.split(separator: " ").last,
+               FT8ReplyDecision.isFT8Grid(String(grid)) {
+                // Their grid message: remember it for the QSO log entry.
+                dxGrid = String(grid).uppercased()
+            }
         case .complete:
             txSequenceStep = 6
             completeTxSequence()
@@ -345,6 +358,38 @@ final class RadioModemViewModel: ObservableObject {
         } else {
             status = .complete("QSO complete with \(dxCallsign)")
         }
+        // Their 73 ended the exchange: offer the QSO for logging.
+        qsoCompleted()
+    }
+
+    /// The QSO ended (their 73 received, or our 73 finished after their RRR/RR73):
+    /// stage the record and offer it for logging. Confirming stores it in history as
+    /// a single entity — decoded and sent lines are never stored.
+    private func qsoCompleted() {
+        guard !qsoLogPresented,
+              !dxCallsign.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        let trimmedReport = report.trimmingCharacters(in: .whitespaces)
+        pendingQSO = QSORecord(id: UUID(), completedAt: Date(),
+                              myCallsign: callsign.trimmingCharacters(in: .whitespaces).uppercased(),
+                              dxCallsign: dxCallsign.trimmingCharacters(in: .whitespaces).uppercased(),
+                              dxGrid: dxGrid,
+                              report: trimmedReport.isEmpty ? nil : trimmedReport)
+        qsoLogPresented = true
+    }
+
+    /// "Log" in the QSO sheet: the completed exchange becomes one history entry.
+    func qsoLogConfirmed() {
+        qsoLogPresented = false
+        if let qso = pendingQSO {
+            history.add(.qso(qso))
+        }
+        pendingQSO = nil
+    }
+
+    /// "Discard" in the QSO sheet: nothing is stored.
+    func qsoLogCancelled() {
+        qsoLogPresented = false
+        pendingQSO = nil
     }
 
     private func scheduleNextTxTransmission() {
@@ -447,11 +492,13 @@ final class RadioModemViewModel: ObservableObject {
             guard let self, self.txSequenceGeneration == generation else { return }
             if !self.listening { self.resumeAfterTransmission() }
         }
-        // Our 73 (Tx5) completes the exchange: stop transmitting. The RX resume above
-        // is kept alive so their sign-off still decodes.
+        // Our 73 (Tx5) completes the exchange — their RRR or RR73 was the trigger:
+        // stop transmitting and offer the QSO for logging. The RX resume above is
+        // kept alive so their sign-off still decodes.
         if txSequenceStep == 5 {
             txSequenceActive = false
             status = .complete("QSO complete with \(dxCallsign)")
+            qsoCompleted()
             return
         }
         guard txSequenceActive else { return }
@@ -902,10 +949,8 @@ final class RadioModemViewModel: ObservableObject {
                 history.add(.picture(picture))
             case .decodedText(let message):
                 decodedMessages.append(message)
-                history.add(.text(message))
-                // A decode proves the input carries real signals again — but only
-                // trust it to re-arm the auto-restart budget once the input has
-                // demonstrably held up for a minute after a degraded-input restart.
+                // History keeps only completed SSTV pictures and completed QSOs —
+                // decoded and sent lines stay in the RX pane only.
                 if Date().timeIntervalSince(lastDegradedRestartAt) > 60 {
                     degradedInputRestarts = 0
                 }
@@ -1183,6 +1228,9 @@ private struct ReceiveTab: View {
         }
         .sheet(isPresented: $model.stationSetupPresented) {
             StationSetupSheet(model: model)
+        }
+        .sheet(isPresented: $model.qsoLogPresented) {
+            QSOLogSheet(model: model)
         }
     }
 
@@ -1698,7 +1746,7 @@ private struct HistoryTab: View {
             List {
                 if store.items.isEmpty {
                     ContentUnavailableView("No history yet", systemImage: "clock.arrow.circlepath",
-                                           description: Text("Decoded messages and received pictures will appear here."))
+                                           description: Text("Completed QSOs and received pictures will appear here."))
                 }
                 ForEach(store.items) { item in
                     switch item {
@@ -1718,11 +1766,10 @@ private struct HistoryTab: View {
                                 Text(picture.startedAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                             }
                         }
-                    case .text(let message):
+                    case .qso(let qso):
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(message.text)
-                            Text("\(message.mode.title) · \(message.receivedAt.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption).foregroundStyle(.secondary)
+                            Text(qso.dxCallsign).font(.headline)
+                            Text(qso.summaryLine).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -1733,6 +1780,46 @@ private struct HistoryTab: View {
             }
             .navigationTitle("History")
         }
+    }
+}
+
+private struct QSOLogSheet: View {
+    @ObservedObject var model: RadioModemViewModel
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let qso = model.pendingQSO {
+                    Section("Completed QSO") {
+                        LabeledContent("Callsign", value: qso.dxCallsign)
+                        LabeledContent("My call", value: qso.myCallsign)
+                        if let grid = qso.dxGrid, !grid.isEmpty {
+                            LabeledContent("Grid", value: grid)
+                        }
+                        if let report = qso.report, !report.isEmpty {
+                            LabeledContent("Report", value: report)
+                        }
+                        LabeledContent("Finished",
+                                      value: qso.completedAt.formatted(date: .abbreviated, time: .shortened))
+                    }
+                    Section {
+                        Text("Log this QSO to history as a single entry. Decoded and sent lines are not stored.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Log QSO")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Discard") { model.qsoLogCancelled() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Log") { model.qsoLogConfirmed() }
+                        .bold()
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }
 
@@ -1785,7 +1872,7 @@ private struct SettingsTab: View {
                 }
                 Section("History") {
                     LabeledContent("Storage", value: "On this device")
-                    LabeledContent("Text modem history", value: "Decoded FT8 messages are stored locally")
+                    LabeledContent("Kept in history", value: "Completed FT8 QSOs and received SSTV pictures")
                 }
                 Section("Modems") {
                     LabeledContent("Robot 36 SSTV", value: "Receive and transmit")

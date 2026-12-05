@@ -12,12 +12,15 @@ verification happens through the user running builds/tests on their Mac and devi
 and through structural checks (brace-balance scripts) after edits. Do not claim
 something compiles; ask the user to run the build command in the Build/test section.
 
-## Current state (2026-12-02)
+## Current state (2026-12-03)
 
 Two modems work end to end on device: **FT8** (receive, transmit, and a WSJT-X-style
 auto-reply sequence) and **SSTV** (ten modes, VIS auto-detect on receive, selectable
 submode on transmit). RTTY is architecture-reserved only. FT8 is the default mode.
-History is local-only; reception is foreground-only; PTT is a right-channel VOX tone.
+History is local-only and holds exactly two kinds of entries: completed FT8 QSOs
+(one entity per QSO, captured via the end-of-QSO "Log QSO" sheet) and received SSTV
+pictures — decoded and sent lines are never stored (legacy text entries are dropped
+on load). Reception is foreground-only; PTT is a right-channel VOX tone.
 
 ### Architecture map
 
@@ -33,7 +36,7 @@ History is local-only; reception is foreground-only; PTT is a right-channel VOX 
 | `DigiSuite/Services/Robot36Decoder.swift` | SSTV mode catalog + `SSTVDecoder` (VIS auto-detect, 1 ms frames). |
 | `DigiSuite/Services/Robot36Encoder.swift` | `SSTVEncoder`/`SSTVTransmitter` for all ten modes. |
 | `DigiSuite/Views/RadioModemRootView.swift` | View model + all UI. Contains the FT8 auto-reply state machine (port of WSJT-X `processMessage`/`genStdMsgs` policy), the slot scheduler, the coalesced UI flush, the station-identity sheet; os_log category `sequence`. |
-| `DigiSuite/Services/RadioHistoryStore.swift` | Local persisted history; coalesced (max one write per 2 s) background persistence. |
+| `DigiSuite/Services/RadioHistoryStore.swift` | Local persisted history: completed QSOs (`QSORecord`, one entity per QSO) and received pictures; legacy text entries dropped on load; coalesced (max one write per 2 s) background persistence. |
 | `DigiSuite/Models/RadioModemModels.swift` | Shared types incl. `DecodedText(sentByMe:)`, `FT8TransmitPeriod`, `FT8QSOProgress`. |
 
 ### Sample-rate architecture (matches both references)
