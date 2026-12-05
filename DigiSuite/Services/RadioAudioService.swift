@@ -127,7 +127,7 @@ final class StreamingAudioResampler {
     }
 }
 
-final class RadioAudioCaptureService {
+final class RadioAudioCaptureService: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let ring = FloatSampleRing(capacity: 480_000)
     // The transmission player rides the capture engine, attached and connected once

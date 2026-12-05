@@ -520,11 +520,12 @@ final class RadioModemViewModel: ObservableObject {
         var pendingRows: [SpectrumRow] = []
         var pendingEvents: [ReceiveEvent] = []
         var flushScheduled = false
-        capture.onAudio = { [weak self] chunk in
-            guard let self else { return }
+        let capture = self.capture
+        capture.onAudio = { [weak self, weak capture] chunk in
+            guard let self, let capture else { return }
             decodeQueue.async {
                 let output = pipeline.process(chunk)
-                self.capture.noteDecodeConsumed(upTo: chunk.startSample + Int64(chunk.samples.count))
+                capture.noteDecodeConsumed(upTo: chunk.startSample + Int64(chunk.samples.count))
                 // Decodes drive the auto-sequence's slot decisions: deliver them
                 // straight to the main queue (queue semantics). They previously rode
                 // the UI flush's asyncAfter timer, which on device ran tens of
