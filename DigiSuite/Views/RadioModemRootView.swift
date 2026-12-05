@@ -298,18 +298,22 @@ final class RadioModemViewModel: ObservableObject {
         if let snr = message.snr {
             report = String(format: "%+03d", Int32(clamping: snr))
         }
-        // Remember the partner's report to us (e.g. "R-15") for the QSO log entry.
-        if let last = message.text.split(separator: " ").last {
-            var token = String(last).uppercased()
-            if token.hasPrefix("R") { token.removeFirst() }
-            if let value = Int(token), (-50...49).contains(value) {
-                dxReport = String(format: "%+03d", value)
-            }
-        }
-        switch FT8ReplyDecision.decide(message: message.text, myCall: callsign,
-                                       dxCallsign: dxCallsign, progress: txSequenceProgress,
-                                       tapped: tapped) {
+        let outcome = FT8ReplyDecision.decide(message: message.text, myCall: callsign,
+                                              dxCallsign: dxCallsign, progress: txSequenceProgress,
+                                              tapped: tapped)
+        switch outcome {
         case .step(let number, let progress):
+            // Remember the partner's report to us (e.g. "R-15") for the QSO log
+            // entry. Only a report that advances our reply (Tx3/Tx4) counts, so
+            // other stations' reports on the band cannot leak into rst_rcvd.
+            if number == 3 || number == 4,
+               let last = message.text.split(separator: " ").last {
+                var token = String(last).uppercased()
+                if token.hasPrefix("R") { token.removeFirst() }
+                if let value = Int(token), (-50...49).contains(value) {
+                    dxReport = String(format: "%+03d", value)
+                }
+            }
             txSequenceStep = number
             txSequenceProgress = progress
             if progress == .report, let grid = message.text.split(separator: " ").last,
