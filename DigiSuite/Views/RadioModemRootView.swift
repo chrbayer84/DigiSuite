@@ -1204,11 +1204,9 @@ private struct ReceiveTab: View {
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
                                 Text(message.receivedAt.formatted(date: .omitted, time: .standard))
                                     .font(.caption).foregroundStyle(.gray).monospacedDigit()
-                                if let snr = message.snr {
-                                    Text("\(snr) dB")
-                                        .font(.caption).foregroundStyle(.gray).monospacedDigit()
-                                        .frame(minWidth: 44, alignment: .trailing)
-                                }
+                                Text(message.sentByMe ? "TX" : (message.snr.map { "\($0) dB" } ?? ""))
+                                    .font(.caption).foregroundStyle(.gray).monospacedDigit()
+                                    .frame(minWidth: 44, alignment: .trailing)
                                 if message.sentByMe {
                                     Text(message.text)
                                         .font(.system(.body, design: .monospaced))
